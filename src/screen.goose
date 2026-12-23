@@ -1,7 +1,10 @@
-// Shows this computer's screen, with the sound it plays, in a browser on it:
+// Shows this computer's screen, with the sound it plays, in a browser:
 //
 //   screen [port]           asks which screen or window to share
 //   screen port SOURCE      captures a PipeWire node by name or serial
+//   --listen ADDRESS        opens the page to other computers, at this address
+//   --input                 prints what viewers do with mouse and keyboard, one
+//                           line each, for a program that carries it out
 //
 // room.goose has the web server and the sockets.
 import std;
@@ -55,21 +58,21 @@ thread_fn listen() {
 }
 
 fn main() {
-    let argv = args();
-    var port: i64 = 8080;
-    if argv.len > 1 {
-        let n, ok = parse_int(argv[1]);
-        port = if ok { n } else { 0 };
+    var a = Arguments {};
+    let fine = read_arguments(a);
+    let port = number_word(a, 0, 8080, 65535);
+    if !fine || a.words.len > 2 || port == 0 {
+        write_stderr("usage: screen [--listen ADDRESS] [--input] [port] [source]\n");
+        exit(2);
     }
-    if argv.len > 3 || port < 1 || port > 65535 { write_stderr("usage: screen [port] [source]\n"); exit(2); }
 
     var bus = pipewire::Bus {};             // stays open while sharing
     var portal = pipewire::Portal {};
     var c = pipewire::Connection {};
     var s = pipewire::Stream {};
     var target: u8[>..] = [];
-    if argv.len == 3 {
-        target.append(argv[2]);
+    if a.words.len == 2 {
+        target.append(a.words[1].text);
         if !pipewire::connect(c, "", "goose-screen") { fail("cannot reach PipeWire", c.error); }
     } else {
         let answer = pipewire::share_screen(bus, portal, pipewire::ShareRequest {}, 120000);
@@ -85,8 +88,8 @@ fn main() {
     if pipewire::next_frame(c, s, frame, 10000) != pipewire::Wait.Ready { fail("no picture arrived", c.error); }
 
     let _ = thread_spawn(listen);
-    var r = Room {};
-    open_room(r, port, true);
+    var r = Room { channels: a.input, .. };
+    open_room(r, port, a.listen, true);
     var encoder = h264::Encoder {};
     var set = h264::Settings { width: 0, height: 0, fps: FPS, .. };
     var pixels: u8[>..] = [];
@@ -109,13 +112,21 @@ fn main() {
         }
         var now = clock_ns() / 1000;
         receive_all(r, now, encoder.level);
+        var typed = false;
+        each_message(r) { text =>
+            // One line each, whatever a viewer puts into it.
+            var clean = true;
+            for c in text { if c < 32 || c == 127 { clean = false; } }
+            if clean { print(text); typed = true; }
+        };
+        if typed { flush_stdout(); }
         // One encoder serves everyone, at the pace of the slowest connection.
-        let a = audience(r, now);
-        if a.want_key { h264::request_key(encoder); }
+        let seen = audience(r, now);
+        if seen.want_key { h264::request_key(encoder); }
         // A still picture goes on getting sharper for a while.
-        let due = a.watching && set.width > 0 && (changed || encoder.want_key || encoder.stale > 0);
-        if due && a.ready && now >= picture_at {
-            h264::set_bitrate(encoder, a.bitrate);
+        let due = seen.watching && set.width > 0 && (changed || encoder.want_key || encoder.stale > 0);
+        if due && seen.ready && now >= picture_at {
+            h264::set_bitrate(encoder, seen.bitrate);
             picture.clear();
             h264::encode(encoder, pixels, set.width * 4, now, picture);
             show_picture(r, now, picture);
@@ -129,7 +140,7 @@ fn main() {
         }
         now = clock_ns() / 1000;
         var wake = send_all(r, now);
-        if a.watching { wake = min(wake, now + 10000); }      // for the sound
+        if seen.watching { wake = min(wake, now + 10000); }      // for the sound
         if due { wake = min(wake, max(picture_at, now + 1000)); }
         wait_room(r, [c.fd, s.wake_fd], wake - now);
         let got = pipewire::next_frame(c, s, frame, 0);

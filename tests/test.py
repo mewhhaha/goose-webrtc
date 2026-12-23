@@ -144,6 +144,7 @@ class Browser:
         self.dtls.set_accept_state()
         self.dtls.set_ciphertext_mtu(1200)
         self.profile = profile
+        self.content = []
         self.done = False
         self.refused = False
 
@@ -167,7 +168,8 @@ class Browser:
                 self.refused = True
         else:
             try:
-                self.dtls.recv(2000)
+                while True:
+                    self.content.append(self.dtls.recv(2000))
             except (SSL.WantReadError, SSL.ZeroReturnError):
                 pass
         try:
@@ -200,11 +202,11 @@ def split_records(datagram):
 class Call:
     """One connection attempt with a clock of its own."""
 
-    def __init__(self, peer, profile=CM, curve=b"X25519:P-256", mangle=None, change=lambda offer: offer):
+    def __init__(self, peer, profile=CM, curve=b"X25519:P-256", mangle=None, change=lambda offer: offer, channels=False):
         self.peer, self.now, self.mangle = peer, 1_000_000, mangle
         self.browser = Browser(profile, curve)
         self.media = []
-        peer.open()
+        peer.open(channels=channels)
         peer.add_address(("10.0.0.1", 5000))
         ok, self.answer = peer.accept(change(self.browser.offer()), self.now)
         assert ok, self.answer
@@ -408,6 +410,195 @@ def test_clock(peer):
     assert min(rates[600:1400]) > 1_000_000, "before"
     assert min(rates[1800:2000]) > 1_000_000, "after"
     assert max(rates[2600:]) < 500_000, "quiet"
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+assert crc32c(b"123456789") == 0xE3069283
+
+
+def chunk(kind, flags, body):
+    return struct.pack(">BBH", kind, flags, 4 + len(body)) + body + bytes(-len(body) % 4)
+
+
+class Association:
+    """The browser's side of SCTP, one packet at a time."""
+
+    def __init__(self, peer, first=0xFFFFFFF0):
+        self.peer, self.call = peer, Call(peer, channels=True)
+        assert self.call.run()["state"] == 2
+        self.first, self.tag, self.chunks = first, 0, []
+        self.send(chunk(1, 0, struct.pack(">IIHHI", 77, 100_000, 1024, 1024, first)))
+        kind, _, body = self.chunks.pop()
+        self.tag, _, _, _, self.theirs = struct.unpack(">IIHHI", body[:16])
+        assert kind == 2 and body[16:20] == b"\0\x07\0\x14"
+        self.send(chunk(10, 0, body[20:36]))
+        assert self.chunks.pop()[0] == 11
+
+    def send(self, *chunks):
+        packet = struct.pack(">HHII", 5000, 5000, self.tag, 0) + b"".join(chunks)
+        self.raw(packet[:8] + struct.pack("<I", crc32c(packet)) + packet[12:])
+
+    def raw(self, packet):
+        call = self.call
+        call.browser.dtls.send(packet)
+        for data in call.browser.advance():
+            self.peer.receive(BROWSER, data, call.now)
+        self.poll()
+
+    def poll(self, later=0):
+        self.call.now += later
+        browser = self.call.browser
+        for _, data in self.peer.poll(self.call.now)[0]:
+            self.call.take(data)
+        for packet in browser.content:
+            assert struct.unpack("<I", packet[8:12])[0] == crc32c(packet[:8] + bytes(4) + packet[12:])
+            assert struct.unpack(">HHI", packet[:8]) == (5000, 5000, 77) and len(packet) <= 1150
+            at = 12
+            while at < len(packet):
+                kind, flags, size = struct.unpack(">BBH", packet[at:at + 4])
+                self.chunks.append((kind, flags, packet[at + 4:at + size]))
+                at += (size + 3) // 4 * 4
+        browser.content.clear()
+
+    def data(self, number, stream, order, kind, data, flags=3):
+        return chunk(0, flags, struct.pack(">IHHI", (self.first + number) & 0xFFFFFFFF, stream, order, kind) + data)
+
+    def opening(self, number, stream, name, kind=0):
+        return self.data(number, stream, 0, 50, struct.pack(">BBHIHH", 3, kind, 0, 0, len(name), 0) + name)
+
+    def report(self):
+        """The last report: up to where all came, and the runs after that."""
+        body = [c[2] for c in self.chunks if c[0] == 3][-1]
+        done, room, count, _ = struct.unpack(">IIHH", body[:12])
+        return (done - self.first) & 0xFFFFFFFF, [struct.unpack(">HH", body[12 + 4 * i:16 + 4 * i]) for i in range(count)], room
+
+
+def test_channels(peer):
+    a = Association(peer)
+    # Unordered data may come before its channel. Numbers wrap on the way.
+    a.send(a.data(1, 3, 0, 51, b"early", 7))
+    assert a.report()[:2] == (0xFFFFFFFF, [(2, 2)]) and peer.messages() == []
+    a.send(a.opening(0, 3, b"loose", 0x81))
+    assert a.report()[:2] == (1, []) and peer.messages() == [(3, "loose", "early")]
+    assert [c[2][4:] for c in a.chunks if c[0] == 0] == [b"\0\x03\0\0\0\0\0\x32\x02"]
+    a.send(chunk(3, 0, struct.pack(">IIHH", a.theirs, 100_000, 0, 0)))
+    a.send(a.opening(2, 5, b"keys"))
+    a.send(chunk(3, 0, struct.pack(">IIHH", a.theirs + 1, 100_000, 0, 0)))
+    # Pieces in the worst order, all of them twice.
+    pieces = [a.data(3, 5, 1, 53, b"A" * 1000, 2), a.data(4, 5, 1, 53, b"B" * 1000, 0), a.data(5, 5, 1, 53, b"C", 1),
+              a.data(6, 5, 2, 51, b"next"), a.data(7, 3, 0, 51, b"at once", 7)]
+    for piece in reversed(pieces[1:]):
+        a.send(piece)
+        a.send(piece)
+    assert a.report()[:2] == (2, [(2, 5)]) and peer.messages() == [(3, "loose", "at once")]
+    a.send(pieces[0])
+    assert a.report()[:2] == (7, []) and peer.messages() == [(5, "keys", b"A" * 1000 + b"B" * 1000 + b"C"), (5, "keys", "next")]
+    # The browser gives up on 8 and 9: half a message and a whole one.
+    a.send(a.data(8, 5, 3, 51, b"half", 2), a.data(10, 5, 5, 51, b"after"))
+    assert peer.messages() == []
+    a.send(chunk(192, 0, struct.pack(">IHH", (a.first + 9) & 0xFFFFFFFF, 5, 4)))
+    assert a.report()[0] == 10 and peer.messages() == [(5, "keys", "after")]
+    # Our messages: repeated until they arrive, and at once after three reports.
+    a.chunks.clear()
+    for i in range(6):
+        assert peer.send(5, f"m{i}")
+    a.poll()
+    assert [c[2][12:] for c in a.chunks] == [b"m0", b"m1", b"m2", b"m3", b"m4", b"m5"]
+    a.chunks.clear()
+    for i in range(3):
+        a.send(chunk(3, 0, struct.pack(">IIHHHH", (a.theirs + 1) & 0xFFFFFFFF, 100_000, 1, 0, 2, 3 + i)))
+    assert [c[2][12:] for c in a.chunks] == [b"m0"]
+    a.poll(later=2_000_000)
+    assert b"m0" in [c[2][12:] for c in a.chunks][1:]
+    a.send(chunk(3, 0, struct.pack(">IIHH", (a.theirs + 7) & 0xFFFFFFFF, 0, 0, 0)))
+    # No room at the browser: one message asks, the others wait.
+    a.chunks.clear()
+    assert peer.send(5, b"x" * 5000) and not peer.send(5, b"x" * 16385) and not peer.send(9, b"x")
+    a.poll()
+    assert len(a.chunks) == 1
+    for done in range(8, 13):
+        a.send(chunk(3, 0, struct.pack(">IIHH", (a.theirs + done) & 0xFFFFFFFF, 100_000, 0, 0)))
+    sent = {c[2][:4]: c[2][12:] for c in a.chunks if c[0] == 0}
+    assert b"".join(sent.values()) == b"x" * 5000
+    # Closing: the answer, and the same for the other direction until confirmed.
+    a.chunks.clear()
+    reset = struct.pack(">HHIIIH", 13, 18, a.first, 0, (a.first + 10) & 0xFFFFFFFF, 5) + b"\0\0"
+    a.send(chunk(130, 0, reset))
+    a.send(chunk(130, 0, reset))
+    answers = [c[2] for c in a.chunks if c[0] == 130]
+    assert answers.count(struct.pack(">HHII", 16, 12, a.first, 1)) == 2
+    assert sum(x[:2] == b"\0\x0d" and x[16:18] == b"\0\x05" for x in answers) == 1
+    a.poll(later=1_000_000)
+    assert sum(c[2][:2] == b"\0\x0d" for c in a.chunks if c[0] == 130) == 2
+    a.send(chunk(130, 0, struct.pack(">HHII", 16, 12, a.theirs, 1)))
+    a.chunks.clear()
+    a.poll(later=2_000_000)
+    assert not a.chunks and not peer.send(5, "gone")
+    # The number can be used again.
+    a.send(a.opening(11, 5, b"new"), a.data(12, 5, 1, 56, b"\0"))
+    assert peer.messages() == [(5, "new", "")] and peer.send(5, "hello")
+    # Who does not take the messages gets no more than there is room for.
+    for i in range(13, 200):
+        a.send(a.data(i, 3, 0, 51, b"flood", 7))
+    done, _, room = a.report()
+    assert done == 140 and room < 1100, (done, room)
+    assert len(peer.messages()) == 128
+    a.send(a.data(141, 3, 0, 51, b"flood", 7))
+    assert a.report()[0] == 141 and a.report()[2] > 100_000
+
+    call = Call(peer)
+    assert "m=application 0 " in call.answer and "sctp-port" not in call.answer
+
+
+def test_hostile_channels(peer):
+    """A page that writes nonsense into its data channels harms nobody."""
+    rng = random.Random(6)
+    for round_ in range(12):
+        a = Association(peer, first=rng.choice([0, 0xFFFFFF80, 0x7FFFFFC0]))
+        a.send(a.opening(0, 1, b"a"), a.opening(1, 3, b"b" * 200, 0x80))
+        number = 2
+        for i in range(400):
+            chunks = []
+            for _ in range(rng.choice([1, 1, 2, 5])):
+                near = (number + rng.randrange(-3, 40)) if rng.random() < 0.9 else rng.getrandbits(32)
+                what = rng.randrange(9)
+                if what < 4:
+                    chunks.append(a.data(near, rng.choice([1, 3, 5, 2000]), rng.randrange(4), rng.choice([50, 51, 53, 56, 9]),
+                                         rng.randbytes(rng.choice([0, 1, 12, 13, 700])), rng.randrange(8)))
+                    number += 1
+                elif what == 4:
+                    chunks.append(chunk(3, 0, struct.pack(">IIHH", (a.theirs + rng.randrange(-2, 9)) & 0xFFFFFFFF, rng.choice([0, 5000]),
+                                                          rng.randrange(4), 0) + rng.randbytes(4 * rng.randrange(4))))
+                elif what == 5:
+                    chunks.append(chunk(192, 0, struct.pack(">I", (a.first + near) & 0xFFFFFFFF) + rng.randbytes(rng.randrange(9))))
+                elif what == 6:
+                    chunks.append(chunk(130, 0, struct.pack(">HHIIIH", rng.choice([13, 16]), rng.choice([16, 18, 12, 3]),
+                                                            (a.first + rng.randrange(4)) & 0xFFFFFFFF, rng.randrange(3), a.first, 1) + b"\0\0"))
+                elif what == 7:
+                    chunks.append(chunk(rng.choice([4, 9, 10, 11, 2, 64, 200]), rng.randrange(256), rng.randbytes(rng.randrange(700))))
+                else:
+                    broken = bytearray(a.opening(near, rng.randrange(40), b"name"))
+                    broken[rng.randrange(len(broken))] ^= 1 << rng.randrange(8)
+                    chunks.append(bytes(broken))
+            joined = b"".join(chunks)[:1100]
+            a.send(joined[:rng.randrange(len(joined) + 1)] if rng.random() < 0.2 else joined)
+            if rng.random() < 0.3:
+                peer.messages()
+            peer.send(rng.choice([1, 3, 5]), rng.randbytes(rng.choice([0, 5, 3000])))
+            a.poll(later=rng.choice([0, 1000, 400_000]) if i % 3 == 0 else 0)
+            a.chunks.clear()
+            if rng.random() < 0.05:
+                a.raw(rng.randbytes(rng.randrange(1, 60)))
+            peer.receive(BROWSER, a.call.request(), a.call.now)
+        assert peer.info()["state"] == 2, peer.info()
 
 
 def test_repeats(peer):

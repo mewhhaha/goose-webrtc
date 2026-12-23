@@ -55,12 +55,37 @@ let tone = null, presented = 0;
   video.requestVideoFrameCallback(onFrame);
   if (!name.includes('silent')) pc.addTransceiver('video', {direction: 'recvonly'});
   pc.addTransceiver('audio', {direction: 'recvonly'});
+  const talk = {echoes: [], opened: [], closed: []};
+  if (name.includes('channel')) {
+    const keys = pc.createDataChannel('keys'), pointer = pc.createDataChannel('pointer', {ordered: false, maxRetransmits: 0});
+    const brief = pc.createDataChannel('brief');
+    for (const c of [keys, pointer, brief]) {
+      c.binaryType = 'arraybuffer';
+      c.onopen = () => talk.opened.push(c.label);
+      c.onclose = () => talk.closed.push(c.label);
+    }
+    keys.onmessage = e => talk.echoes.push(typeof e.data == 'string' ? e.data : new Uint8Array(e.data).reduce((a, b) => a + b, 0));
+    brief.onmessage = e => brief.close();
+    keys.onopen = async () => {
+      talk.opened.push('keys');
+      brief.readyState == 'open' ? brief.send('bye') : brief.addEventListener('open', () => brief.send('bye'));
+      keys.send('');
+      keys.send(new Uint8Array(16384).fill(3));
+      for (let i = 0; i < 400; i++) {
+        keys.send('key ' + i);
+        if (pointer.readyState == 'open') pointer.send('move ' + i);
+        await new Promise(r => setTimeout(r, 8));
+      }
+      try { keys.send('x'.repeat(16385)); talk.echoes.push('too long was sent'); } catch (e) {}
+      keys.send(new Uint8Array(0));
+    };
+  }
   await pc.setLocalDescription();
   const answer = await post('/offer/', pc.localDescription.sdp);
   await pc.setRemoteDescription({type: 'answer', sdp: await answer.text()});
   while (true) {
     await new Promise(r => setTimeout(r, 250));
-    const out = {state: pc.connectionState, secure: pc.getReceivers()[0].transport?.state, delays: delays.splice(0), tone: tone && tone(), width: video.videoWidth, presented};
+    const out = {state: pc.connectionState, secure: pc.getReceivers()[0].transport?.state, delays: delays.splice(0), tone: tone && tone(), width: video.videoWidth, presented, talk};
     (await pc.getStats()).forEach(r => { if (r.type == 'inbound-rtp') out[r.kind] = r; });
     const reply = await post('/report/', JSON.stringify(out));
     if (await reply.text() == 'close') { pc.close(); return; }
@@ -91,6 +116,7 @@ class Case:
     kind = "m"
     fps = 30
     opus = False
+    channels = False
     bitrate = 2_500_000
     most = 20_000_000
 
@@ -100,7 +126,7 @@ class Case:
     async def answer(self, offer):
         self.peer = Peer()
         self.link = await Link(self.peer, **self.link).open()
-        self.peer.open(self.bitrate, self.opus, self.most)
+        self.peer.open(self.bitrate, self.opus, self.most, self.channels)
         await self.prepare()
         ok, text = self.peer.accept(offer)
         assert ok, text
@@ -127,6 +153,7 @@ class Case:
             while passed >= (sound + 1) * 0.02:
                 self.send_sound(sound)
                 sound += 1
+            self.step()
             self.link.flush()
             await asyncio.sleep(0.004)
         await self.end()
@@ -136,6 +163,9 @@ class Case:
         samples = [0.25 * math.sin(2 * math.pi * 440 * (i * 960 + k) / 48000) for k in range(960)]
         both = [v for s in samples for v in (s, s)]
         self.peer.sound(struct.pack(f"<{len(both)}f", *both), 2, 48000, clock() - 20000)
+
+    def step(self):
+        pass
 
     async def end(self):
         pass
@@ -277,6 +307,36 @@ class Silent(Case):
     """Sound without video."""
 
 
+class Channel(Case):
+    """Messages both ways while a tenth of all packets gets lost."""
+    seconds = 9.0
+    link = dict(delay=0.02, loss=0.1, loss_back=0.1)
+    channels = True
+
+    def __init__(self):
+        super().__init__()
+        self.keys, self.moves = [], []
+
+    def step(self):
+        for channel, name, data in self.peer.messages():
+            if name == "pointer":
+                self.moves.append(data)
+                continue
+            if name == "keys":
+                self.keys.append(data)
+            assert self.peer.send(channel, data)
+
+    def check(self):
+        super().check()
+        keys = [f"key {i}" for i in range(400)]
+        assert self.keys == ["", bytes([3]) * 16384, *keys, b""], [k for k in self.keys if len(k) < 100]
+        talk = self.late()[-1]["talk"]
+        assert talk["echoes"] == ["", 3 * 16384, *keys, 0], talk["echoes"]
+        assert sorted(talk["opened"]) == ["brief", "keys", "pointer"] and talk["closed"] == ["brief"], talk
+        # Nothing repeats a lost position of the pointer, but the rest arrives.
+        assert len(set(self.moves)) == len(self.moves) and 300 < len(self.moves) < 400, len(self.moves)
+
+
 class Leaves(Case):
     """The browser closes the page: the peer notices at once."""
     seconds = 3.0
@@ -328,7 +388,7 @@ class Public(Case):
         server.close()
 
 
-CASES = {c.__name__.lower(): c for c in (Clean, FullHd, Lossy, Opus, Narrow, Endless, Slides, Silent, Public, Leaves, Farewell)}
+CASES = {c.__name__.lower(): c for c in (Clean, FullHd, Lossy, Opus, Narrow, Endless, Slides, Silent, Public, Channel, Leaves, Farewell)}
 
 
 async def group(names):

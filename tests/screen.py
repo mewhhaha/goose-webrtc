@@ -9,6 +9,7 @@ import math
 import os
 import pathlib
 import re
+import socket
 import statistics
 import subprocess
 import sys
@@ -74,6 +75,39 @@ const watch = async seconds => {
   await browser.close();
 })().catch(e => { console.error(e); process.exit(1); });
 """
+
+# Moves the mouse over the page and types, and prints what the page showed.
+USE = r"""
+const {chromium} = require('playwright');
+(async () => {
+  const browser = await chromium.launch({args: ['--autoplay-policy=no-user-gesture-required']});
+  const page = await (await browser.newContext({viewport: {width: 1000, height: 800}})).newPage();
+  await page.goto(process.argv[1], {waitUntil: 'commit', timeout: 10000});
+  await page.waitForFunction(() => document.querySelector('video')?.onpointerdown, null, {timeout: 10000});
+  await page.waitForFunction(() => document.querySelector('video').videoWidth > 0);
+  await page.mouse.move(100, 200);
+  await page.mouse.move(500, 380);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.mouse.wheel(0, 120);
+  await page.keyboard.press('Shift+A');
+  await page.evaluate(() => onkeydown({preventDefault() {}, type: 'keydown', code: 'two\nlines', key: 'x'}));
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(500);
+  console.log(await page.evaluate(() => location.host + ' ' + document.getElementById('status').textContent));
+  await browser.close();
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+def own_address():
+    """An address of this computer that is not the loopback one, or None."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))     # sends nothing
+            return s.getsockname()[0]
+        except OSError:
+            return None
 
 
 class Screen(unittest.TestCase):
@@ -199,6 +233,42 @@ class Screen(unittest.TestCase):
         self.assertEqual(ask(url + "offer", "http://example.com", b"v=0"), 403)
         self.assertEqual(ask(url + "offer", None, b"v=0"), 403)
         self.assertEqual(ask(url + "offer", "http://localhost:8097", b"v=0"), 400)
+
+    def printed(self, log):
+        """What the program said besides its address and troubles with sound."""
+        return [line for line in log.read_text().splitlines() if not line.startswith(("open ", "screen: "))]
+
+    def test_input(self):
+        """Another address of this computer stands in for another computer."""
+        address = own_address()
+        self.assertIsNotNone(address, "this test needs a network")
+        self.source("used", "moving")
+        _, url, log = self.screen("--listen", address, "--input", "8098", "used")
+        self.assertRegex(url, rf"^http://{re.escape(address)}:8098/[0-9a-f]{{32}}/$")
+        used = subprocess.run(["node", "-e", USE, "--", url], capture_output=True, text=True, timeout=60)
+        self.assertEqual((used.returncode, used.stdout), (0, f"{address}:8098 connected\n"), used.stderr)
+        lines = self.printed(log)
+        moves = [line for line in lines if line.startswith("move ")]
+        self.assertTrue(moves)
+        self.assertEqual([line for line in lines if line not in moves], [
+            "down 0.50000 0.50000 0", "up 0.50000 0.50000 0", "wheel 0.50000 0.50000 0 120",
+            "key down ShiftLeft Shift", "key down KeyA A", "key up KeyA A", "key up ShiftLeft Shift",
+            "key down Enter Enter", "key up Enter Enter"])
+        # The page is not on the loopback address then.
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", 8098), 1).close()
+
+    def test_no_input_unless_asked(self):
+        self.source("watched", "moving")
+        _, url, log = self.screen("8099", "watched")
+        used = subprocess.run(["node", "-e", USE, "--", url], capture_output=True, text=True, timeout=60)
+        self.assertIn("Timeout", used.stderr)
+        self.assertEqual(self.printed(log), [])
+
+    def test_wrong_arguments(self):
+        for arguments in ["--listen"], ["--listen", "0.0.0.0", "8100", "x"], ["--other"], ["0"], ["8100", "a", "b"]:
+            child, url, _ = self.screen(*arguments)
+            self.assertEqual((child.wait(5), url), (2, None), arguments)
 
 
 if __name__ == "__main__":

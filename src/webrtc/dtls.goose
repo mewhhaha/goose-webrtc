@@ -3,7 +3,7 @@
 // fingerprints in the session descriptions, and the result is keys for SRTP.
 //
 // Only ECDHE with ECDSA certificates and AES-128-GCM is offered. All browsers
-// have it. Data sent through DTLS itself is ignored.
+// have it.
 namespace webrtc;
 
 import std;
@@ -23,6 +23,7 @@ enum Step { Idle, Hello, Secure, Finished, Done, Failed }
 const CHANGE_CIPHER: u8 = 20;
 const ALERT: u8 = 21;
 const HANDSHAKE: u8 = 22;
+const CONTENT: u8 = 23;
 
 const HELLO_VERIFY: i64 = 3;
 const SERVER_HELLO: i64 = 2;
@@ -208,6 +209,11 @@ fn dtls_goodbye(d: Dtls&, out: u8[>..]&) {
     if d.step == Step.Done || d.step == Step.Finished { write_record(d, out, ALERT, 1, "\x01\x00"); }
 }
 
+fn dtls_send(d: Dtls&, content: const u8[:], out: u8[>..]&) {
+    assert(d.step == Step.Done);
+    write_record(d, out, CONTENT, 1, content);
+}
+
 fn open_record(d: Dtls&, data: const u8[:], kind: u8, content: u8[>..]&) -> bool {
     let size = data.len - 13;
     if !d.ready || size < 24 { return false; }
@@ -227,7 +233,8 @@ fn open_record(d: Dtls&, data: const u8[:], kind: u8, content: u8[>..]&) -> bool
 
 // Takes in a datagram. Anything broken or unexpected is dropped, as the
 // network may have made it, unless it proves that the handshake cannot work.
-fn dtls_receive(d: Dtls&, id: const Identity&, now: i64, data: const u8[:]) {
+// What the browser sent through the finished connection goes to `F`.
+fn dtls_receive<F>(d: Dtls&, id: const Identity&, now: i64, data: const u8[:]) {
     var at: i64 = 0;
     while at + 13 <= data.len && d.step != Step.Failed && d.step != Step.Idle {
         let size: i64 = binary::u16be(data, at + 11);
@@ -240,6 +247,7 @@ fn dtls_receive(d: Dtls&, id: const Identity&, now: i64, data: const u8[:]) {
         if epoch == 0 { content.append(record[13..]); }
         else if epoch != 1 || !open_record(d, record, kind, content) { continue; }
         if kind == HANDSHAKE { take_fragments(d, id, now, content, epoch); }
+        else if kind == CONTENT { if epoch == 1 && d.step == Step.Done { F(content[..]); } }
         else if kind == ALERT && content.len == 2 && !(epoch == 0 && d.step == Step.Done) {
             if content[1] == 0 { dtls_fail(d, "the browser closed the connection"); }
             else if content[0] == 2 {

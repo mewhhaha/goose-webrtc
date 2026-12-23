@@ -5,8 +5,11 @@ written in Goose without any C. It is made for watching a screen: pictures
 show up as soon as they arrive, lost packets are repeated, and the bitrate
 follows what the connection can carry.
 
-This is a first version. It only sends, and only to browsers that make the
-offer. Its cryptography comes from
+Messages go both ways over data channels, so the viewer's mouse and keyboard
+can come back.
+
+This is a first version. It sends video and sound but receives none, and only
+talks to browsers that make the offer. Its cryptography comes from
 [goose-crypto](https://github.com/mewhhaha/goose-crypto), which **nobody has
 independently reviewed yet, and neither has this library**.
 
@@ -17,7 +20,8 @@ independently reviewed yet, and neither has this library**.
 ./build/live                  # then open http://localhost:8080
 ```
 
-This shows a moving test picture with a tone, to up to four viewers at once.
+This shows a moving test picture with a tone, to up to four viewers at once,
+and a mark where they point.
 [src/live.goose](src/live.goose) has the encoder and the loop that sends, and
 [src/room.goose](src/room.goose) the web server that swaps the session
 descriptions.
@@ -32,9 +36,20 @@ To show your real screen, with the sound that the computer plays:
 
 [src/screen.goose](src/screen.goose) captures with
 [goose-pipewire](https://github.com/mewhhaha/goose-pipewire). The page opens
-only on the same computer, at an address that other users cannot guess. It was
-tested with a private PipeWire server and a stand-in for the desktop's dialog,
-not yet on a real GNOME or KDE desktop.
+only on the same computer, at an address that other users cannot guess. With
+`--input` it prints what viewers do with mouse and keyboard, one line each, for
+another program to carry out. [src/live.html](src/live.html) describes the
+lines.
+
+Both examples take `--listen ADDRESS`, with an IPv4 address of this computer,
+to let other computers open the page. Whoever has the printed address can then
+watch, and with `--input` send input. The page travels over plain HTTP: video,
+sound and messages are encrypted, but someone on the network in between can read
+the address or change the page. Use it on a network that you trust, or put HTTPS
+in front in your own program.
+
+The screen example was tested with a private PipeWire server and a stand-in for
+the desktop's dialog, not yet on a real GNOME or KDE desktop.
 
 ## Use
 
@@ -77,6 +92,10 @@ while webrtc::next_packet(p, now, to, datagram) { webrtc::udp_send(socket, to, d
   3.6 kHz (G.711). For better sound, set `opus: true` in the settings and pass
   packets of an Opus encoder to `send_opus`.
 - `close` returns the last datagrams, which tell the browser at once.
+- With `channels: true` in the settings, the page can open data channels.
+  `read_message` gives what it sent, until it returns false, and `send_message`
+  answers. `channel_name` tells the channels apart. Text is not checked to be
+  valid UTF-8.
 - `belongs` finds the right peer when several share one socket.
 - `discover` asks a STUN server for the public address of the socket, for
   viewers outside the local network. Call it before `accept`.
@@ -95,8 +114,10 @@ you trust: whoever can change it can watch.
 
 ## Limits
 
-- No data channels, so mouse and keyboard need another way back.
-- No receiving, and no offers of our own.
+- Data channels are opened by the page only. At most 16 at once, with messages
+  of up to 16 KB. What we send on them always arrives, also where the page asked
+  for messages to be dropped instead of repeated.
+- No receiving of video or sound, and no offers of our own.
 - No TURN. Two strict firewalls or NATs in between can prevent a connection.
 - No Opus encoder.
 - Lost packets are repeated only if the browser offers a stream for it (RTX), as

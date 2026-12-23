@@ -10,6 +10,32 @@
 <p id="status">Connecting</p>
 <script>
 const show = text => { document.getElementById('status').textContent = text; };
+// Mouse and keyboard, if the program wants them, as lines of text. Places go
+// from 0 to 1 across the picture:
+//   move X Y, down X Y BUTTON, up X Y BUTTON, wheel X Y DX DY,
+//   key down CODE KEY, key up CODE KEY
+const sendInput = (pc, view) => {
+  // A lost position is not worth repeating, since the next one follows.
+  const moves = pc.createDataChannel('moves', {ordered: false, maxRetransmits: 0});
+  const input = pc.createDataChannel('input');
+  const place = e => {
+    // The picture may leave a border on two sides.
+    const box = view.getBoundingClientRect();
+    const scale = Math.min(box.width / view.videoWidth, box.height / view.videoHeight);
+    const at = (p, from, size, length) => Math.min(Math.max((p - from - (size - length * scale) / 2) / (length * scale), 0), 1).toFixed(5);
+    return at(e.clientX, box.left, box.width, view.videoWidth) + ' ' + at(e.clientY, box.top, box.height, view.videoHeight);
+  };
+  const send = (channel, text) => { if (channel.readyState == 'open') channel.send(text); };
+  input.onopen = () => {
+    view.controls = false;
+    view.oncontextmenu = e => e.preventDefault();
+    view.onpointermove = e => send(moves, `move ${place(e)}`);
+    view.onpointerdown = e => { view.setPointerCapture(e.pointerId); send(input, `down ${place(e)} ${e.button}`); };
+    view.onpointerup = e => send(input, `up ${place(e)} ${e.button}`);
+    view.onwheel = e => { e.preventDefault(); send(input, `wheel ${place(e)} ${e.deltaX} ${e.deltaY}`); };
+    onkeydown = onkeyup = e => { e.preventDefault(); send(input, `key ${e.type.slice(3)} ${e.code} ${e.key}`); };
+  };
+};
 (async () => {
   const pc = new RTCPeerConnection();
   // Frees the place at once instead of after a timeout.
@@ -20,6 +46,7 @@ const show = text => { document.getElementById('status').textContent = text; };
   pc.onconnectionstatechange = () => show(pc.connectionState);
   pc.addTransceiver('video', {direction: 'recvonly'});
   pc.addTransceiver('audio', {direction: 'recvonly'});
+  sendInput(pc, document.getElementById('view'));
   await pc.setLocalDescription();
   const answer = await fetch('offer', {method: 'POST', body: pc.localDescription.sdp});
   if (!answer.ok) throw new Error(await answer.text());
