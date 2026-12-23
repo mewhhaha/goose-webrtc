@@ -19,7 +19,7 @@ const name = location.pathname.slice(1);
 const post = (path, body) => fetch(path + name, {method: 'POST', body});
 const canvas = new OffscreenCanvas(24, 1), context = canvas.getContext('2d', {willReadFrequently: true});
 const delays = [];
-let tone = null;
+let tone = null, presented = 0;
 (async () => {
   const pc = window.pc = new RTCPeerConnection();
   const video = document.getElementById('v'), stream = new MediaStream();
@@ -41,7 +41,8 @@ let tone = null;
       return {hertz: best * 48000 / 16384, level: bins[best], noise: 10 * Math.log10(other)};
     };
   };
-  const onFrame = () => {
+  const onFrame = (now, about) => {
+    presented = about.presentedFrames;
     // The bars along the top tell when the picture was drawn.
     const cell = Math.floor(video.videoWidth / 24);
     context.drawImage(video, 0, 0, cell * 24, Math.min(cell, video.videoHeight / 4), 0, 0, 24, 1);
@@ -59,7 +60,7 @@ let tone = null;
   await pc.setRemoteDescription({type: 'answer', sdp: await answer.text()});
   while (true) {
     await new Promise(r => setTimeout(r, 250));
-    const out = {state: pc.connectionState, secure: pc.getReceivers()[0].transport?.state, delays: delays.splice(0), tone: tone && tone(), width: video.videoWidth};
+    const out = {state: pc.connectionState, secure: pc.getReceivers()[0].transport?.state, delays: delays.splice(0), tone: tone && tone(), width: video.videoWidth, presented};
     (await pc.getStats()).forEach(r => { if (r.type == 'inbound-rtp') out[r.kind] = r; });
     const reply = await post('/report/', JSON.stringify(out));
     if (await reply.text() == 'close') { pc.close(); return; }
@@ -144,6 +145,12 @@ class Case:
             self.task.cancel()
             self.link.stop()
             self.peer.__exit__()
+
+    def history(self):
+        """What happened when, to tell a slow sender from a slow browser."""
+        for t, r in self.reports:
+            sent = sum(1 for at, _ in self.infos if at <= t)
+            print(f"  {t:5.2f} s: {sent} drawn, {r.get('video', {}).get('framesDecoded', 0)} decoded, {r['presented']} shown, delays {r['delays']}")
 
     # What came of it, after the first seconds.
     def late(self):
@@ -371,13 +378,13 @@ async def group(names):
                 if os.environ.get("TRACE"):
                     for t, i in case.infos[::10]:
                         print(f"  {t:5.2f} s: estimate {i['bitrate'] / 1e6:5.2f} Mb/s, trip {i['trip'] / 1000:.0f} ms, waiting {i['waiting'] / 1000:.0f} ms, queued {i['queued']}, sent {i['packets']}, repeated {i['repeated']}")
-                    for t, r in case.reports:
-                        print(f"  {t:5.2f} s: delays {r['delays']}")
+                    case.history()
                 case.check()
                 print(f"{name} ok", flush=True)
             except AssertionError as e:
                 failed += 1
                 print(f"{name} FAILED: {e!r}", flush=True)
+                case.history()
     finally:
         for case in cases.values():
             case.stop()
@@ -393,18 +400,24 @@ async def main():
         sys.exit(1 if await group(names) else 0)
     # Each case has its own process, since drawing and encoding hold up
     # everything else in it. Two at a time, so that they do not compete for the
-    # processor.
+    # processor. The largest pictures take most of it, so they go alone.
     places = asyncio.Semaphore(2)
 
     async def run(name):
         async with places:
+            if name == "fullhd":
+                await places.acquire()
             process = await asyncio.create_subprocess_exec(sys.executable, __file__, name, stdout=asyncio.subprocess.PIPE)
             text, _ = await process.communicate()
+            if name == "fullhd":
+                places.release()
             print(text.decode(), end="", flush=True)
             if process.returncode:
                 print(f"{name} did not pass", flush=True)
             return process.returncode
 
+    # First, since it waits for both places.
+    names.sort(key=lambda name: name != "fullhd")
     sys.exit(1 if any(await asyncio.gather(*map(run, names))) else 0)
 
 
