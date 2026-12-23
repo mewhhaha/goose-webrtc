@@ -160,7 +160,7 @@ class Screen(unittest.TestCase):
         self.assertLess(statistics.median(late), 150)
         self.assertEqual(view["status"], "connected")
 
-    def test_moving_with_sound(self):
+    def play_tone(self):
         speaker = self.server.speaker("speaker")
         self.addCleanup(self.server.stop, speaker)
         body = array.array("h", (int(8192 * math.sin(2 * math.pi * 440 * (i // 2) / 48000)) for i in range(48000 * 2 * 20))).tobytes()
@@ -169,15 +169,31 @@ class Screen(unittest.TestCase):
             out.setparams((2, 2, 48000, 0, "NONE", ""))
             out.writeframes(body)
         self.start("pw-play", "--volume", "1.0", "--target", "speaker", file)
+
+    def check_tone(self, view):
+        self.assertLess(abs(view["hertz"] - 440), 6)
+        self.assertGreater(view["level"], -30)
+        self.assertLess(view["noise"], view["level"] - 20)
+
+    def test_moving_with_sound(self):
+        self.play_tone()
         self.source("moving", "moving")
         _, url, log = self.screen("8091", "moving")
         views = self.watch(url, 6, viewers=2)
         for view in views:
             self.check_moving(view, 6)
-            self.assertLess(abs(view["hertz"] - 440), 6)
-            self.assertGreater(view["level"], -30)
-            self.assertLess(view["noise"], view["level"] - 20)
+            self.check_tone(view)
         self.assertNotIn("screen:", log.read_text())
+
+    def test_sound_beside_large_pictures(self):
+        """Pictures that take long to encode do not interrupt the sound."""
+        self.play_tone()
+        self.source("large", "large")
+        _, url, _ = self.screen("8100", "large")
+        view, = self.watch(url, 6)
+        print(f"{len(view['shown'])} large pictures, tone {view['hertz']:.0f} Hz at {view['level']:.0f} dB, the rest at {view['noise']:.0f} dB", flush=True)
+        self.assertGreater(len(view["shown"]), 3)
+        self.check_tone(view)
 
     def test_still(self):
         """Nothing changes any more, but a new viewer still sees the picture."""

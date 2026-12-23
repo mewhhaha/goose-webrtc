@@ -18,9 +18,6 @@ import room;
 
 const FPS: i64 = 30;
 
-// A piece of what the speaker plays.
-struct Sound { time: i64, channels: i64, rate: i64, samples: f32[..960] }
-
 fn fail(what: const u8[:], why: const u8[:]) {
     var text: u8[>..] = [];
     format(text, "screen: ", what, if why.len > 0 { ": " } else { "" }, why, "\n");
@@ -28,33 +25,23 @@ fn fail(what: const u8[:], why: const u8[:]) {
     exit(1);
 }
 
-// Has a thread of its own, because sound that nobody takes within 20 ms is
-// lost, and a large picture takes longer than that to encode.
-thread_fn listen() {
-    var c = pipewire::Connection {};
-    var s = pipewire::Stream {};
-    var samples: f32[>..] = [];
-    if pipewire::connect(c, "", "goose-screen")
-        && pipewire::capture_audio(c, s, pipewire::AudioRequest { name: "goose-screen-sound", playback: true, .. }) {
-        loop {
-            samples.clear();
-            let got = pipewire::next_audio(c, s, samples, 1000);
-            if got == pipewire::Wait.Failed { break; }
-            if got == pipewire::Wait.Timeout { continue; }
-            let start = clock_ns() / 1000 - samples.len / s.channels * 1000000 / s.rate;
-            var at: i64 = 0;
-            while at < samples.len {
-                let count = min(960, samples.len - at);
-                var piece = Sound { time: start + at / s.channels * 1000000 / s.rate, channels: s.channels, rate: s.rate, samples: [] };
-                piece.samples.append(samples[at..at + count]);
-                qput(piece);
-                at += count;
-            }
-        }
-    }
+fn no_sound(c: pipewire::Connection&) {
     var text: u8[>..] = [];
     format(text, "screen: no sound: ", c.error, "\n");
     write_stderr(text);
+    pipewire::close(c);
+}
+
+// Sends what the speaker has played. Sound that nobody takes within 20 ms is
+// lost, so this runs often, also while a picture is encoded.
+fn hear(c: pipewire::Connection&, s: pipewire::Stream&, r: Room&) {
+    if c.fd < 0 { return; }
+    var samples: f32[>..] = [];
+    let got = pipewire::next_audio(c, s, samples, 0);
+    if got == pipewire::Wait.Failed { no_sound(c); return; }
+    if samples.len == 0 { return; }
+    let start = clock_ns() / 1000 - samples.len / s.channels * 1000000 / s.rate;
+    play_sound(r, start, samples, s.channels, s.rate);
 }
 
 fn main() {
@@ -87,7 +74,13 @@ fn main() {
     var frame = pipewire::Frame {};
     if pipewire::next_frame(c, s, frame, 10000) != pipewire::Wait.Ready { fail("no picture arrived", c.error); }
 
-    let _ = thread_spawn(listen);
+    // The sound comes over a connection of its own.
+    var ear = pipewire::Connection {};
+    var heard = pipewire::Stream {};
+    if !pipewire::connect(ear, "", "goose-screen")
+        || !pipewire::capture_audio(ear, heard, pipewire::AudioRequest { name: "goose-screen-sound", playback: true, .. }) {
+        no_sound(ear);
+    }
     var r = Room { channels: a.input, .. };
     open_room(r, port, a.listen, true);
     var encoder = h264::Encoder {};
@@ -128,21 +121,19 @@ fn main() {
         if due && seen.ready && now >= picture_at {
             h264::set_bitrate(encoder, seen.bitrate);
             picture.clear();
-            h264::encode(encoder, pixels, set.width * 4, now, picture);
+            h264::encode_with(encoder, pixels, set.width * 4, now, picture) {
+                hear(ear, heard, r);
+                let _ = send_all(r, clock_ns() / 1000);
+            };
             show_picture(r, now, picture);
             changed = false;
             picture_at = max(picture_at + 1000000 / FPS, now);
         }
-        loop {
-            let piece, some = qpoll<Sound>();
-            if !some { break; }
-            play_sound(r, piece.time, piece.samples, piece.channels, piece.rate);
-        }
+        hear(ear, heard, r);
         now = clock_ns() / 1000;
         var wake = send_all(r, now);
-        if seen.watching { wake = min(wake, now + 10000); }      // for the sound
         if due { wake = min(wake, max(picture_at, now + 1000)); }
-        wait_room(r, [c.fd, s.wake_fd], wake - now);
+        wait_room(r, [c.fd, s.wake_fd, ear.fd, heard.wake_fd], wake - now);
         let got = pipewire::next_frame(c, s, frame, 0);
         if got == pipewire::Wait.Failed { fail("the capture has ended", c.error); }
         fresh = got == pipewire::Wait.Ready;

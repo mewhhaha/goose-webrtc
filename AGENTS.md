@@ -6,7 +6,7 @@ Python may only appear in tests.
 ## Rules for the code
 
 - Only `src/webrtc/sys.goose` may call the operating system, apart from
-  `random_bytes`. Everything else has to build with `wtime-aot`.
+  `random_bytes`. Everything else has to build without the Linux host.
 - A `Peer` never reads a clock. Times come in as arguments, so tests can run
   hours in a second.
 - `Peer` has a fixed size, so that programs can keep many in an array.
