@@ -71,7 +71,10 @@ struct Speed {
 
 // The rate to send at when there is more than usual to send.
 fn steady_rate(s: const Speed&) -> i64 {
-    return if s.waiting > LONG { s.estimate * 6 / 10 } else { s.estimate * 11 / 10 };
+    // Pictures without a pause would otherwise never let a queue drain.
+    return if s.waiting > LONG { s.estimate * 6 / 10 }
+        else if s.waiting > SHORT { s.estimate * 9 / 10 }
+        else { s.estimate * 11 / 10 };
 }
 
 // Records a packet. Returns the number that it has to carry.
