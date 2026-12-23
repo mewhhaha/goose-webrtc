@@ -379,11 +379,23 @@ async def group(names):
 
 async def main():
     names = sys.argv[1:] or list(CASES)
-    failed = 0
-    # Two at a time, so that they do not compete for the processor.
-    for i in range(0, len(names), 2):
-        failed += await group(names[i:i + 2])
-    sys.exit(1 if failed else 0)
+    if len(names) == 1:
+        sys.exit(1 if await group(names) else 0)
+    # Each case has its own process, since drawing and encoding hold up
+    # everything else in it. Two at a time, so that they do not compete for the
+    # processor.
+    places = asyncio.Semaphore(2)
+
+    async def run(name):
+        async with places:
+            process = await asyncio.create_subprocess_exec(sys.executable, __file__, name, stdout=asyncio.subprocess.PIPE)
+            text, _ = await process.communicate()
+            print(text.decode(), end="", flush=True)
+            if process.returncode:
+                print(f"{name} did not pass", flush=True)
+            return process.returncode
+
+    sys.exit(1 if any(await asyncio.gather(*map(run, names))) else 0)
 
 
 if __name__ == "__main__":
