@@ -1,0 +1,446 @@
+"""Checks against published vectors, libsrtp and OpenSSL, and hostile input."""
+import hashlib
+import hmac
+import os
+import random
+import re
+import struct
+import zlib
+
+import pylibsrtp
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from OpenSSL import SSL, crypto
+
+from peer import Peer
+
+CM, GCM = 1, 7
+BROWSER = "192.0.2.7", 40000
+PASSWORD = "0123456789abcdefghijklmn"
+OFFER = """v=0
+o=- 1 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1 2
+m=video 9 UDP/TLS/RTP/SAVPF 96 102 103 108 109
+c=IN IP4 0.0.0.0
+a=candidate:1 1 udp 2113937151 x.local 40710 typ host
+a=candidate:2 1 udp 1677729535 192.0.2.7 40000 typ srflx raddr 0.0.0.0 rport 0
+a=ice-ufrag:abcd
+a=ice-pwd:%s
+a=fingerprint:sha-256 %s
+a=setup:actpass
+a=mid:0
+a=extmap:4 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+a=recvonly
+a=rtcp-mux
+a=rtpmap:96 VP8/90000
+a=rtpmap:102 H264/90000
+a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f
+a=rtpmap:108 H264/90000
+a=rtcp-fb:108 transport-cc
+a=rtcp-fb:108 nack
+a=rtcp-fb:108 nack pli
+a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
+a=rtpmap:109 rtx/90000
+a=fmtp:109 apt=108
+m=audio 9 UDP/TLS/RTP/SAVPF 111 0
+c=IN IP4 0.0.0.0
+a=mid:1
+a=recvonly
+a=rtcp-mux
+a=rtpmap:111 opus/48000/2
+a=rtpmap:0 PCMU/8000
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+c=IN IP4 0.0.0.0
+a=mid:2
+a=sctp-port:5000
+""".replace("\n", "\r\n")
+
+# RFC 5769, sections 2.1 to 2.3.
+STUN = {
+    "000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff"
+    "80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249"
+    "c1b571a280280004e57a3bcf": "true true 1 0:0:0:0:0:0:0:0 0 1845494271",
+    "0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643"
+    "000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96": "true true 257 192.0.2.1 32853 0",
+    "010100482112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000140002a1470113a9fa"
+    "a5d3f179bc25f4b5bed2b9d900080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c":
+        "true true 257 2001:db8:1234:5678:11:2233:4455:6677 32853 0",
+}
+
+
+def test_stun(peer):
+    password = b"VOkJxbRl1RmTxUk/WvJxBt"
+    for message, expected in STUN.items():
+        raw = bytes.fromhex(message)
+        body = bytes([len(password)]) + password
+        assert peer.call("t", body + raw).decode() == expected, peer.call("t", body + raw)
+        for i in range(len(raw)):
+            if i in range(len(raw) - 8, len(raw) - 4):
+                continue  # without a recognizable checksum the integrity still holds
+            broken = bytearray(raw)
+            broken[i] ^= 1
+            assert not peer.call("t", body + broken).startswith(b"true true"), i
+
+
+def policy(profile, key, inbound):
+    names = {CM: pylibsrtp.Policy.SRTP_PROFILE_AES128_CM_SHA1_80, GCM: pylibsrtp.Policy.SRTP_PROFILE_AEAD_AES_128_GCM}
+    kind = pylibsrtp.Policy.SSRC_ANY_INBOUND if inbound else pylibsrtp.Policy.SSRC_ANY_OUTBOUND
+    return pylibsrtp.Policy(key=key, ssrc_type=kind, srtp_profile=names[profile])
+
+
+def test_srtp(peer):
+    rng = random.Random(1)
+    for profile in CM, GCM:
+        for _ in range(60):
+            key = rng.randbytes(28 if profile == GCM else 30)
+            size = rng.choice([1, 15, 16, 17, 64, 200, 1100])
+            sequence = rng.randrange(0x8000)
+            rtp = b"\x80\x60" + struct.pack(">HII", sequence, 1234, rng.getrandbits(32)) + rng.randbytes(size)
+            ours = peer.call("u", bytes([profile]) + b"r" + key + rtp, now=sequence)
+            assert pylibsrtp.Session(policy(profile, key, True)).unprotect(ours) == rtp
+            rtcp = b"\x80\xc8" + struct.pack(">HI", 6, rng.getrandbits(32)) + rng.randbytes(20)
+            index = rng.randrange(1, 1 << 30)
+            ours = peer.call("u", bytes([profile]) + b"c" + key + rtcp, now=index)
+            assert pylibsrtp.Session(policy(profile, key, True)).unprotect_rtcp(ours) == rtcp
+            theirs = pylibsrtp.Session(policy(profile, key, False)).protect_rtcp(rtcp)
+            assert peer.call("u", bytes([profile]) + b"o" + key + theirs) == rtcp
+            broken = bytearray(theirs)
+            broken[rng.randrange(len(broken))] ^= 1 << rng.randrange(8)
+            assert peer.call("u", bytes([profile]) + b"o" + key + bytes(broken)) == b""
+
+
+def stun(kind, transaction, attributes, password):
+    body = b"".join(struct.pack(">HH", k, len(v)) + v + bytes(-len(v) % 4) for k, v in attributes)
+    head = struct.pack(">HHI", kind, len(body) + 24, 0x2112A442) + transaction
+    body += struct.pack(">HH", 8, 20) + hmac.digest(password.encode(), head + body, "sha1")
+    head = struct.pack(">HHI", kind, len(body) + 8, 0x2112A442) + transaction
+    return head + body + struct.pack(">HHI", 0x8028, 4, zlib.crc32(head + body) ^ 0x5354554E)
+
+
+class Browser:
+    """Plays the browser's part with OpenSSL and libsrtp."""
+
+    def __init__(self, profile, curve):
+        key = crypto.PKey()
+        private = ec.generate_private_key(ec.SECP256R1())
+        key = crypto.PKey.from_cryptography_key(private)
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test")])
+        import datetime
+        day = datetime.datetime(2026, 1, 1)
+        self.certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(private.public_key())
+                            .serial_number(77).not_valid_before(day).not_valid_after(day.replace(year=2040))
+                            .sign(private, hashes.SHA256()))
+        context = SSL.Context(SSL.DTLS_METHOD)
+        context.set_verify(SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, lambda *_: True)
+        context.use_certificate(crypto.X509.from_cryptography(self.certificate))
+        context.use_privatekey(key)
+        context.set_tlsext_use_srtp({CM: b"SRTP_AES128_CM_SHA1_80", GCM: b"SRTP_AEAD_AES_128_GCM"}[profile])
+        context.set_options(SSL.OP_CIPHER_SERVER_PREFERENCE)
+        SSL._lib.SSL_CTX_set1_curves_list(context._context, curve)
+        self.dtls = SSL.Connection(context)
+        self.dtls.set_accept_state()
+        self.dtls.set_ciphertext_mtu(1200)
+        self.profile = profile
+        self.done = False
+        self.refused = False
+
+    def offer(self):
+        digest = hashlib.sha256(self.certificate.public_bytes(crypto_encoding())).hexdigest().upper()
+        return OFFER % (PASSWORD, ":".join(re.findall("..", digest)))
+
+    def handle(self, data):
+        self.dtls.bio_write(data)
+        return self.advance()
+
+    def advance(self):
+        out = []
+        if not self.done:
+            try:
+                self.dtls.do_handshake()
+                self.done = True
+            except SSL.WantReadError:
+                pass
+            except SSL.Error:
+                self.refused = True
+        else:
+            try:
+                self.dtls.recv(2000)
+            except (SSL.WantReadError, SSL.ZeroReturnError):
+                pass
+        try:
+            while True:
+                out.append(self.dtls.bio_read(1500))
+        except SSL.WantReadError:
+            return out
+
+    def sessions(self):
+        salt = 12 if self.profile == GCM else 14
+        raw = self.dtls.export_keying_material(b"EXTRACTOR-dtls_srtp", 2 * (16 + salt))
+        keys = [raw[i * 16:i * 16 + 16] + raw[32 + i * salt:32 + (i + 1) * salt] for i in range(2)]
+        return pylibsrtp.Session(policy(self.profile, keys[0], True)), pylibsrtp.Session(policy(self.profile, keys[1], False))
+
+
+def crypto_encoding():
+    from cryptography.hazmat.primitives.serialization import Encoding
+    return Encoding.DER
+
+
+def split_records(datagram):
+    at, out = 0, []
+    while at < len(datagram):
+        end = at + 13 + struct.unpack(">H", datagram[at + 11:at + 13])[0]
+        out.append(datagram[at:end])
+        at = end
+    return out
+
+
+class Call:
+    """One connection attempt with a clock of its own."""
+
+    def __init__(self, peer, profile=CM, curve=b"X25519:P-256", mangle=None):
+        self.peer, self.now, self.mangle = peer, 1_000_000, mangle
+        self.browser = Browser(profile, curve)
+        self.media = []
+        peer.open()
+        peer.add_address(("10.0.0.1", 5000))
+        ok, self.answer = peer.accept(self.browser.offer(), self.now)
+        assert ok, self.answer
+        self.ufrag = re.search(r"a=ice-ufrag:(\S+)", self.answer)[1]
+        self.password = re.search(r"a=ice-pwd:(\S+)", self.answer)[1]
+        self.sent_flights = []
+
+    def request(self, extra=()):
+        attributes = [(6, f"{self.ufrag}:abcd".encode()), (0x24, b"\x6e\0\0\xff"), (0x802A, bytes(8)), *extra]
+        return stun(1, os.urandom(12), attributes, self.password)
+
+    def run(self, steps=80, step=50_000):
+        self.peer.receive(BROWSER, self.request([(0x25, b"")]), self.now)
+        for _ in range(steps):
+            packets, _ = self.peer.poll(self.now)
+            for to, data in packets:
+                assert to == BROWSER, to
+                self.take(data)
+            if self.browser.done and self.peer.info()["state"] != 1:
+                break
+            self.now += step
+        return self.peer.info()
+
+    def take(self, data):
+        if data[0] == 0:
+            transaction = data[8:20]
+            mapped = struct.pack(">BBHI", 0, 1, 5000 ^ 0x2112, 0x0A000001 ^ 0x2112A442)
+            self.peer.receive(BROWSER, stun(0x101, transaction, [(0x20, mapped)], PASSWORD), self.now)
+        elif data[0] == 1:
+            pass
+        elif 20 <= data[0] < 64:
+            replies = self.browser.handle(data)
+            self.sent_flights.append(replies)
+            for reply in self.mangle(replies) if self.mangle else replies:
+                self.peer.receive(BROWSER, reply, self.now)
+        else:
+            self.media.append(data)
+
+
+def test_handshake(peer):
+    for profile in CM, GCM:
+        for curve, group in (b"X25519:P-256", 29), (b"P-256", 23):
+            call = Call(peer, profile, curve)
+            info = call.run()
+            assert not call.browser.refused
+            assert info["state"] == 2 and info["profile"] == profile and info["group"] == group, info
+            shown = call.browser.dtls.get_peer_certificate().to_cryptography()
+            shown.public_key().verify(shown.signature, shown.tbs_certificate_bytes, ec.ECDSA(hashes.SHA256()))
+            printed = re.search(r"fingerprint:sha-256 (\S+)", call.answer)[1].replace(":", "").lower()
+            assert shown.fingerprint(hashes.SHA256()).hex() == printed
+            check_media(peer, call)
+    assert "m=application 0 UDP/DTLS/SCTP webrtc-datachannel" in call.answer
+
+
+def rtp_payload(packet):
+    at = 12
+    if packet[0] & 0x10:
+        at += 4 + 4 * struct.unpack(">H", packet[14:16])[0]
+    return packet[at:]
+
+
+def check_media(peer, call):
+    """Puts pictures together from the packets, with some lost and repeated."""
+    inbound, outbound = call.browser.sessions()
+    now = call.now
+    peer.call("f", struct.pack("<qqc", 640, 360, b"n"), now)
+    packets, ssrc = {}, None
+    lost = None
+    for round_ in range(400):
+        now += 2000
+        for _, data in peer.poll(now)[0]:
+            if data[0] < 128:
+                call.now = now
+                call.take(data)
+                continue
+            if 200 <= data[1] <= 207:
+                report = inbound.unprotect_rtcp(data)
+                assert report[1] == 200
+                continue
+            packet = inbound.unprotect(data)
+            kind = packet[1] & 127
+            sequence = struct.unpack(">H", packet[2:4])[0]
+            assert len(data) <= 1200
+            if kind == 108:
+                ssrc = packet[8:12]
+                if len(packets) == 5 and lost is None:
+                    lost = sequence
+                    continue
+                packets[sequence] = packet
+            else:
+                assert kind == 109
+                original = rtp_payload(packet)
+                assert struct.unpack(">H", original[:2])[0] == lost
+                packets[lost] = packet[:1] + bytes([packet[1]]) + original[:2] + packet[4:12] + original[2:]
+                packets[lost] = bytes([0x80]) + packets[lost][1:]
+        if round_ == 50:
+            assert lost is not None
+            nack = b"\x81\xcd" + struct.pack(">HI", 3, 1) + ssrc + struct.pack(">HH", lost, 0)
+            sealed = outbound.protect_rtcp(nack)
+            peer.receive(BROWSER, sealed, now)
+            peer.receive(BROWSER, sealed, now)
+    first = min(packets)
+    assert sorted(packets) == list(range(first, first + len(packets)))
+    stream = b""
+    for sequence in sorted(packets):
+        payload = rtp_payload(packets[sequence])
+        kind = payload[0] & 31
+        if kind == 24:
+            at = 1
+            while at < len(payload):
+                size = struct.unpack(">H", payload[at:at + 2])[0]
+                stream += b"\0\0\0\1" + payload[at + 2:at + 2 + size]
+                at += 2 + size
+        elif kind == 28:
+            if payload[1] & 0x80:
+                stream += b"\0\0\0\1" + bytes([payload[0] & 0xE0 | payload[1] & 31])
+            stream += payload[2:]
+        else:
+            stream += b"\0\0\0\1" + payload
+        last = sequence == max(packets)
+        assert bool(packets[sequence][1] & 0x80) == last
+    import av
+    decoder = av.CodecContext.create("h264", "r")
+    frames = decoder.decode(av.Packet(stream)) + decoder.decode(None)
+    assert len(frames) == 1 and (frames[0].width, frames[0].height) == (640, 360)
+
+
+def test_repeats(peer):
+    """Handshakes survive loss, duplicates and a wrong order."""
+    rng = random.Random(3)
+    for seed in range(12):
+        def mangle(replies):
+            out = [record for reply in replies for record in split_records(reply)]
+            rng.shuffle(out)
+            return [r for r in out for _ in range(rng.choice([0, 1, 1, 1, 2]))]
+        call = Call(peer, mangle=mangle)
+        info = None
+        for _ in range(30):
+            info = call.run(steps=5, step=100_000)
+            if info["state"] == 2:
+                break
+            if call.now > 25_000_000:
+                break
+            # OpenSSL's timer runs on real time, so repeat for it.
+            for reply in mangle(next((f for f in reversed(call.sent_flights) if f), [])):
+                peer.receive(BROWSER, reply, call.now)
+        assert info["state"] == 2, (seed, info)
+
+
+def test_imposters(peer):
+    """A wrong certificate, a wrong password and strangers get nowhere."""
+    call = Call(peer)
+    call.browser = Browser(CM, b"X25519:P-256")
+    info = call.run()
+    assert info["state"] == 3 and "certificate" in info["problem"], info
+
+    call = Call(peer)
+    call.password = "x" * 24
+    info = call.run(steps=3)
+    assert info["state"] == 1 and not call.sent_flights
+
+    call = Call(peer)
+    call.run()
+    assert not peer.receive(("192.0.2.8", 9), b"\x80\xc8" + bytes(40), call.now)
+
+
+def test_silence(peer):
+    """A browser that vanishes is noticed after the timeout, not before."""
+    call = Call(peer)
+    call.run()
+    start = call.now
+    while peer.info()["state"] == 2:
+        call.now += 100_000
+        peer.poll(call.now)
+        assert call.now - start < 10_000_000
+    assert 4_000_000 < call.now - start < 8_000_000 and "gone" in peer.info()["problem"]
+
+
+def test_hostile(peer):
+    rng = random.Random(4)
+
+    def mutate(data):
+        data = bytearray(data)
+        for _ in range(rng.choice([1, 1, 2, 8])):
+            what = rng.randrange(4)
+            if what == 0 and data:
+                data[rng.randrange(len(data))] = rng.choice([0, 1, 127, 128, 255, rng.randrange(256)])
+            elif what == 1:
+                del data[rng.randrange(len(data) + 1):]
+            elif what == 2 and data:
+                at = rng.randrange(len(data))
+                data[at:at] = data[at:at + rng.randrange(40)]
+            elif data:
+                at = rng.randrange(len(data))
+                del data[at:at + rng.randrange(20)]
+        return bytes(data)
+
+    for _ in range(3000):
+        peer.open()
+        peer.accept(mutate((OFFER % (PASSWORD, ":".join(["AB"] * 32))).encode()))
+        peer.poll()
+    # The server's half of the handshake, each time with something broken.
+    for _ in range(150):
+        call = Call(peer, mangle=lambda replies: [mutate(r) if rng.random() < 0.7 else r for r in replies])
+        call.run(steps=8, step=300_000)
+        for _ in range(20):
+            peer.receive(BROWSER, mutate(call.request()), call.now)
+    # An authentic browser that sends nonsense in its reports.
+    call = Call(peer)
+    call.run()
+    _, outbound = call.browser.sessions()
+    peer.call("f", struct.pack("<qqc", 640, 360, b"n"), call.now)
+    ssrc = int(re.search(r"a=ssrc:(\d+)", call.answer)[1])
+    for i in range(20000):
+        call.now += 1000
+        kind, count = rng.choice([(201, 1), (205, 1), (205, 15), (206, 1), (206, 4), (200, 1), (203, 1)])
+        words = rng.randrange(12)
+        body = struct.pack(">II", 1, ssrc) + rng.randbytes(words * 4)
+        if rng.random() < 0.5 and count == 15 and words > 2:
+            body = body[:8] + struct.pack(">HH", rng.randrange(200), rng.randrange(1, 300)) + body[12:]
+        size = len(body) // 4 + rng.choice([0, 0, 0, 0, 1, -1])
+        peer.receive(BROWSER, outbound.protect_rtcp(bytes([0x80 | count, kind]) + struct.pack(">H", size) + body), call.now)
+        if i % 50 == 0:
+            for _, data in peer.poll(call.now)[0]:
+                call.take(data)
+            assert 300_000 <= peer.info()["bitrate"] <= 20_000_000
+    assert peer.info()["state"] == 2, peer.info()
+
+
+def main():
+    with Peer() as peer:
+        for name, test in list(globals().items()):
+            if name.startswith("test_"):
+                test(peer)
+                print(name[5:], "ok", flush=True)
+
+
+if __name__ == "__main__":
+    main()

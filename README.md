@@ -1,0 +1,131 @@
+# goose-webrtc
+
+Streams live video and sound from a Goose program to a browser over WebRTC,
+written in Goose without any C. It is made for watching a screen: pictures
+show up as soon as they arrive, lost packets are repeated, and the bitrate
+follows what the connection can carry.
+
+This is a first version. It only sends, and only to browsers that make the
+offer. Its cryptography comes from
+[goose-crypto](https://github.com/mewhhaha/goose-crypto), which **nobody has
+independently reviewed yet, and neither has this library**.
+
+## Try it
+
+```sh
+./build.sh src/live.goose     # Linux x86-64, needs Clang
+./build/live                  # then open http://localhost:8080
+```
+
+This shows a moving test picture with a tone, to up to four viewers at once.
+[src/live.goose](src/live.goose) is all of it: the web server that swaps the
+session descriptions, the encoder and the loop that sends.
+
+## Use
+
+Place [src/webrtc](src/webrtc) and goose-crypto's `src/crypto` next to your
+program's main file. Pictures come from
+[goose-h264](https://github.com/mewhhaha/goose-h264) or any other source of
+H.264 in the Annex B format.
+
+A `Peer` is one viewer. It does no input or output of its own: you pass it the
+datagrams that arrive, and send the ones it returns.
+
+```goose
+var identity = webrtc::Identity {};             // one for the whole program
+assert(webrtc::make_identity(identity));
+
+var p = webrtc::Peer {};
+webrtc::open(p, identity, webrtc::Settings {});
+webrtc::add_address(p, address);                // where the UDP socket can be reached
+if !webrtc::accept(p, now, offer, answer) { print(p.problem); }
+// Give `answer` back to the browser. Then, over and over:
+
+webrtc::receive(p, now, from, datagram);        // for each one that arrived
+if webrtc::take_key_request(p, now) { h264::request_key(encoder); }
+if webrtc::ready(p) {
+    h264::set_bitrate(encoder, p.bitrate);
+    picture.clear();
+    h264::encode(encoder, pixels, stride, now, picture);
+    webrtc::send_video(p, now, picture);
+}
+while webrtc::next_packet(p, now, to, datagram) { webrtc::udp_send(socket, to, datagram); }
+// Sleep until something arrives, but no longer than webrtc::next_wake(p).
+```
+
+- Times are in microseconds, of any clock that only moves forward.
+- `p.state` goes from `New` to `Connecting`, `Connected` and `Closed`. Then
+  `p.problem` says why.
+- `ready` is false while earlier pictures are still on their way out. Skip
+  the picture then. Sending it would only add delay.
+- `send_sound` takes samples and sends telephone quality, one channel up to
+  3.6 kHz (G.711). For better sound, set `opus: true` in the settings and pass
+  packets of an Opus encoder to `send_opus`.
+- `close` returns the last datagrams, which tell the browser at once.
+- `belongs` finds the right peer when several share one socket.
+- `discover` asks a STUN server for the public address of the socket, for
+  viewers outside the local network. Call it before `accept`.
+- `add_candidate` takes addresses that the browser finds after its offer.
+
+[src/webrtc/sys.goose](src/webrtc/sys.goose) has the sockets, and is the only
+file that calls the operating system. It needs a native build, `goosew --target
+native` and then Clang, because `wtime-aot` cannot open sockets yet.
+Everything else also runs as a `wtime-aot` program.
+
+### In the browser
+
+[src/live.html](src/live.html) has the whole page. The offer must ask to
+receive (`recvonly`), and goes to your program as plain text over any channel
+you trust: whoever can change it can watch.
+
+## Limits
+
+- No data channels, so mouse and keyboard need another way back.
+- No receiving, and no offers of our own.
+- No TURN. Two strict firewalls or NATs in between can prevent a connection.
+- No Opus encoder.
+- Only DTLS 1.2 with ECDSA certificates, which browsers make by default.
+- Browsers name H.264 level 3.1 (720p) in their offers. Chromium plays 1080p
+  all the same. Other browsers were not tried.
+
+## Speed
+
+From drawing a picture to Chromium showing it, on one shared 2.1 GHz Intel
+Xeon that also ran the browser and a simulated connection:
+
+| Connection | Picture | Median delay | 95% within |
+|---|---|---:|---:|
+| perfect | 1280x720, 30 per second | 19 ms | 31 ms |
+| perfect | 1920x1080, 30 per second | 26 ms | 46 ms |
+| 40 ms round trip, 5% of packets lost | 320x180 noise | 84 ms | 145 ms |
+| 40 ms round trip, 1.5 Mb/s | 640x360 noise, far too much for it | 345 ms | 446 ms |
+
+In the last case 1.4 Mb/s got through and the connection's queue stayed near
+15 ms. The delay is the time that one such picture takes at that rate. These
+are single runs of [tests/browser.py](tests/browser.py).
+
+Packing and encrypting takes about 21 to 23 µs a packet, or 2 ms for 100 KB
+([tests/bench.goose](tests/bench.goose)).
+
+## Tests
+
+```sh
+python3 -m venv .venv && .venv/bin/python -m pip install -r tests/requirements.txt
+./build.sh
+.venv/bin/python tests/test.py       # vectors, libsrtp, OpenSSL and hostile input
+.venv/bin/python tests/browser.py    # needs Node with Playwright and its Chromium
+```
+
+Both run the `wtime-aot` build. `test.py` connects to OpenSSL's DTLS, checks
+the packets with libsrtp, and sends thousands of broken offers, handshakes and
+reports. `browser.py` streams to Chromium over simulated connections and reads
+the delay from the picture.
+
+## Patents
+
+H.264 is covered by patents. See the note in
+[goose-h264](https://github.com/mewhhaha/goose-h264#patents).
+
+## License
+
+[MIT](LICENSE)

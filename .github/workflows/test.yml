@@ -1,0 +1,29 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        opt: ['-O0', '-O2']
+    env:
+      GOOSE_OPT: ${{ matrix.opt }}
+      GOOSEW_DAEMON: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m venv .venv && .venv/bin/python -m pip install -r tests/requirements.txt
+      - run: ./build.sh tests/driver.goose tests/bench.goose src/live.goose
+      - run: .venv/bin/python tests/test.py
+      - run: npm install --no-save --no-package-lock playwright@1.63.0 && npx playwright install --with-deps chromium
+      - run: .venv/bin/python tests/browser.py
+      - name: Check that the benchmark runs
+        run: ./build/bench.elf

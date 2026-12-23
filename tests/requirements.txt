@@ -1,0 +1,5 @@
+av==19.1.0
+cryptography==51.0.1
+numpy==2.5.3
+pylibsrtp==1.2.0
+pyopenssl==26.5.1
