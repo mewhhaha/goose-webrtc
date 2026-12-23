@@ -224,6 +224,16 @@ class Narrow(Case):
         assert self.delay()[0] < 700, self.delay()
 
 
+class Endless(Narrow):
+    """The same without any pause between the pictures."""
+    size = 320, 180
+
+    def check(self):
+        super().check()
+        waits = sorted(i["waiting"] / 1000 for t, i in self.infos if t > WARM_UP)
+        assert waits[int(len(waits) * 0.95)] < 40, waits[::20]
+
+
 class Slides(Case):
     """Quiet, but every two seconds the whole screen changes."""
     seconds = 10.0
@@ -311,7 +321,7 @@ class Public(Case):
         server.close()
 
 
-CASES = {c.__name__.lower(): c for c in (Clean, FullHd, Lossy, Opus, Narrow, Slides, Silent, Public, Leaves, Farewell)}
+CASES = {c.__name__.lower(): c for c in (Clean, FullHd, Lossy, Opus, Narrow, Endless, Slides, Silent, Public, Leaves, Farewell)}
 
 
 async def group(names):
