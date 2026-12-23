@@ -217,7 +217,11 @@ class Narrow(Case):
         super().check()
         rates = [i["bitrate"] for t, i in self.infos if t > 5]
         assert 0.5e6 < statistics.median(rates) < 1.6e6, statistics.median(rates)
-        assert self.delay()[0] < 400, self.delay()
+        # What counts is the queue on the way. Most of the delay is the time that
+        # such a picture takes to encode and to pass, about 0.3 s at this rate.
+        waits = [i["waiting"] / 1000 for t, i in self.infos if t > WARM_UP]
+        assert statistics.median(waits) < 40 and sorted(waits)[int(len(waits) * 0.95)] < 150, sorted(waits)[::20]
+        assert self.delay()[0] < 700, self.delay()
 
 
 class Slides(Case):

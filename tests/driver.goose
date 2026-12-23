@@ -136,7 +136,7 @@ fn main() {
         } else if op == 'i' {
             format(out, "{\"state\":", (if p.state == webrtc::State.New { 0 } else if p.state == webrtc::State.Connecting { 1 }
                 else if p.state == webrtc::State.Connected { 2 } else { 3 }), ",\"problem\":\"", p.problem, "\",\"bitrate\":", p.bitrate,
-                ",\"waiting\":", p.speed.waiting, ",\"queued\":", p.queue.waiting, ",\"repeated\":", p.repeated, ",\"packets\":", p.video.packets, ",\"trip\":", p.round_trip,
+                ",\"waiting\":", p.speed.waiting, ",\"arriving\":", webrtc::arriving_rate(p.speed), ",\"queued\":", p.queue.waiting, ",\"repeated\":", p.repeated, ",\"packets\":", p.video.packets, ",\"trip\":", p.round_trip,
                 ",\"discovering\":", p.discovering, ",\"profile\":", p.dtls.profile, ",\"group\":", p.dtls.group, "}");
         } else if op == 'u' {
             // SRTP by itself: profile, control or not, index, key and salt.

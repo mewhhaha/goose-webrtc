@@ -14,6 +14,7 @@ import binary;
 const RECENT: i64 = 2048;       // packets remembered
 const WINDOW: i64 = 20;
 const LONG: i64 = 80000;        // microseconds in a queue that viewers notice
+const SHORT: i64 = 15000;       // more than jitter
 const BINS: i64 = 10;           // of 50 ms, for the rate that arrives
 
 enum Trend { Steady, Rising, Falling }
@@ -138,6 +139,13 @@ fn note_arrival(s: Speed&, n: i64, arrived: i64) {
     let sent = s.sent_at[n % RECENT];
     let size: i64 = s.sizes[n % RECENT];
     if abs(arrived - s.arrived_last) > 5000000 { restart_trend(s); }
+    // The browser's clock starts again every 12 days.
+    if arrived < s.arrived_last - 5000000 {
+        s.bins = [0; 10];
+        s.bin = arrived / 50000;
+        s.run_rate = 0;
+        s.least_until = -1;
+    }
     s.arrived_last = arrived;
 
     let travel = arrived - sent;
@@ -239,17 +247,28 @@ fn take_arrivals(s: Speed&, now: i64, round_trip: i64, data: const u8[:]) -> i64
     return newest;
 }
 
+// Bits per second over the last half second.
+fn arriving_rate(s: const Speed&) -> i64 {
+    return sum(s.bins[..]) * 8 * 1000000 / (BINS * 50000);
+}
+
 fn adjust(s: Speed&, now: i64, round_trip: i64) {
-    let arriving = sum(s.bins[..]) * 8 * 1000000 / (BINS * 50000);
+    let arriving = arriving_rate(s);
     let run = if s.arrived_last - s.run_at < 500000 { s.run_rate } else { 0 };
     let passed = min(now - s.updated_at, 1000000);
     s.updated_at = now;
-    // A long queue is a clear sign, whatever its trend.
-    if s.trend == Trend.Rising || (s.waiting > LONG && run > 0) {
+    // A long queue is a clear sign, whatever its trend. A trend without any
+    // queue is only jitter.
+    if (s.trend == Trend.Rising && s.waiting > SHORT) || (s.waiting > LONG && run > 0) {
         if now - s.lowered_at > round_trip + 100000 {
             let real = max(arriving, run);
             s.knee = real;
-            s.estimate = min(s.estimate, real * 85 / 100);
+            // A queue behind a long run shows the limit. Otherwise, what
+            // arrives may be little because little was sent. Then go down
+            // step by step. Real trouble persists.
+            let shown = run > 0 && s.waiting > LONG;
+            let least = if shown { 0 } else { s.estimate * 7 / 10 };
+            s.estimate = min(s.estimate, max(real * 85 / 100, least));
             s.lowered_at = now;
         }
     } else if s.trend == Trend.Steady {

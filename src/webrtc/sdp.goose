@@ -329,7 +329,7 @@ fn write_answer(out: u8[>..]&, o: const Offer&, s: const AnswerSettings&, candid
             format(out, "a=fmtp:", m.codec, " level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=", m.profile[..4]);
             format_int(out, s.level, 16, 2, '0');
             out.append("\r\n");
-            if m.nack { format(out, "a=rtcp-fb:", m.codec, " nack\r\n"); }
+            if m.nack && m.resend != NO_CODEC { format(out, "a=rtcp-fb:", m.codec, " nack\r\n"); }
             if m.pli { format(out, "a=rtcp-fb:", m.codec, " nack pli\r\n"); }
             if m.fir { format(out, "a=rtcp-fb:", m.codec, " ccm fir\r\n"); }
             if m.arrivals { format(out, "a=rtcp-fb:", m.codec, " transport-cc\r\n"); }

@@ -380,6 +380,10 @@ fn take_feedback(p: Peer&, now: i64, data: const u8[:]) {
     }
     p.bitrate = p.speed.estimate;
     let q .= p.queue;
+    // Without a stream for repeats, a lost packet costs a key picture, which the
+    // browser asks for. It cannot go out again in its own stream: it would get a
+    // new arrival number, and AES-GCM must never seal two packets with one nonce.
+    if p.again.codec == 0 { return; }
     for m in f.missing {
         // The newest packet sent with this sequence number.
         let ahead = (p.video.first + q.sent - 1 - m) & 0xffff;
@@ -572,13 +576,11 @@ fn next_packet(p: Peer&, now: i64, to: Address&, out: u8[>..]&) -> bool {
         remove_at(p.lost, 0);
         if q.made - n > SLOTS { continue; }
         p.repeated += 1;
-        if p.again.codec != 0 {
-            repeat_packet(q, p.video, p.again, n, out);
-            number_packet(p, p.video, now, out);
-            let index = p.again.first + p.again.packets;
-            p.again.packets += 1;
-            protect_rtp(p.rtp, out, p.video.head.len, index);
-        } else { video_packet(p, now, n, out); }
+        repeat_packet(q, p.video, p.again, n, out);
+        number_packet(p, p.video, now, out);
+        let index = p.again.first + p.again.packets;
+        p.again.packets += 1;
+        protect_rtp(p.rtp, out, p.video.head.len, index);
         q.repeated[n % SLOTS] = now;
         pace(p, now, out.len);
         return true;
@@ -614,6 +616,7 @@ fn number_packet(p: Peer&, t: const Track&, now: i64, out: u8[>..]&) {
     out[t.count_at + 1] = n as! u8;
 }
 
+// Only once for each `n`, since that is what makes the nonce.
 fn video_packet(p: Peer&, now: i64, n: i64, out: u8[>..]&) {
     out.append(queued(p.queue, n));
     number_packet(p, p.video, now, out);

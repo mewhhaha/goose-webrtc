@@ -84,6 +84,8 @@ you trust: whoever can change it can watch.
 - No receiving, and no offers of our own.
 - No TURN. Two strict firewalls or NATs in between can prevent a connection.
 - No Opus encoder.
+- Lost packets are repeated only if the browser offers a stream for it (RTX), as
+  Chromium does. Otherwise a loss costs a key picture.
 - Only DTLS 1.2 with ECDSA certificates, which browsers make by default.
 - Browsers name H.264 level 3.1 (720p) in their offers. Chromium plays 1080p
   all the same. Other browsers were not tried.
@@ -97,11 +99,11 @@ Xeon that also ran the browser and a simulated connection:
 |---|---|---:|---:|
 | perfect | 1280x720, 30 per second | 19 ms | 31 ms |
 | perfect | 1920x1080, 30 per second | 26 ms | 46 ms |
-| 40 ms round trip, 5% of packets lost | 320x180 noise | 84 ms | 145 ms |
-| 40 ms round trip, 1.5 Mb/s | 640x360 noise, far too much for it | 345 ms | 446 ms |
+| 40 ms round trip, 5% of packets lost | 320x180 noise | 78 ms | 151 ms |
+| 40 ms round trip, 1.5 Mb/s | 640x360 noise, far too much for it | 358 ms | 421 ms |
 
-In the last case 1.4 Mb/s got through and the connection's queue stayed near
-15 ms. The delay is the time that one such picture takes at that rate. These
+In the last case 1.4 Mb/s got through and the connection's queue stayed
+below 40 ms. The delay is the time that one such picture takes at that rate. These
 are single runs of [tests/browser.py](tests/browser.py).
 
 Packing and encrypting takes about 21 to 23 µs a packet, or 2 ms for 100 KB

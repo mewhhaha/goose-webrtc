@@ -200,13 +200,13 @@ def split_records(datagram):
 class Call:
     """One connection attempt with a clock of its own."""
 
-    def __init__(self, peer, profile=CM, curve=b"X25519:P-256", mangle=None):
+    def __init__(self, peer, profile=CM, curve=b"X25519:P-256", mangle=None, change=lambda offer: offer):
         self.peer, self.now, self.mangle = peer, 1_000_000, mangle
         self.browser = Browser(profile, curve)
         self.media = []
         peer.open()
         peer.add_address(("10.0.0.1", 5000))
-        ok, self.answer = peer.accept(self.browser.offer(), self.now)
+        ok, self.answer = peer.accept(change(self.browser.offer()), self.now)
         assert ok, self.answer
         self.ufrag = re.search(r"a=ice-ufrag:(\S+)", self.answer)[1]
         self.password = re.search(r"a=ice-pwd:(\S+)", self.answer)[1]
@@ -330,6 +330,84 @@ def check_media(peer, call):
     decoder = av.CodecContext.create("h264", "r")
     frames = decoder.decode(av.Packet(stream)) + decoder.decode(None)
     assert len(frames) == 1 and (frames[0].width, frames[0].height) == (640, 360)
+
+
+def test_nonces(peer):
+    """No two packets share a nonce, also when the browser asks for repeats."""
+    def without_rtx(offer):
+        return re.sub(r"a=(rtpmap|fmtp):109[^\r]*\r\n", "", offer)
+
+    for change in without_rtx, lambda offer: offer:
+        call = Call(peer, GCM, change=change)
+        assert call.run()["state"] == 2
+        repeats = change is not without_rtx
+        assert ("a=rtcp-fb:108 nack\r\n" in call.answer) == ("rtx/90000" in call.answer) == repeats
+        assert "a=rtcp-fb:108 nack pli\r\n" in call.answer
+        inbound, outbound = call.browser.sessions()
+        ssrc = struct.pack(">I", int(re.search(r"a=ssrc:(\d+)", call.answer)[1]))
+        sealed, starts = {}, []
+        for picture in range(3):
+            peer.call("f", struct.pack("<qqc", 640, 360, b"n"), call.now)
+            fresh = True
+            for _ in range(300):
+                call.now += 2000
+                for _, data in peer.poll(call.now)[0]:
+                    if data[0] < 128 or 200 <= data[1] <= 207:
+                        if data[0] < 128:
+                            call.take(data)
+                        continue
+                    nonce = data[8:12] + data[2:4]
+                    assert nonce not in sealed, "a nonce was used twice"
+                    sealed[nonce] = data
+                    if data[1] & 127 == 108:
+                        if fresh:
+                            starts.append(rtp_payload(inbound.unprotect(data))[0] & 31)
+                            fresh = False
+                        nack = b"\x81\xcd" + struct.pack(">HI", 3, 1) + ssrc + data[2:4] + b"\0\0"
+                        peer.receive(BROWSER, outbound.protect_rtcp(nack), call.now)
+            call.now += 2_000_000
+            if picture == 1:
+                loss = b"\x81\xce" + struct.pack(">HI", 2, 1) + ssrc
+                peer.receive(BROWSER, outbound.protect_rtcp(loss), call.now)
+        # The first picture is a key picture, and so is the one asked for.
+        assert starts[0] == starts[2] == 24 != starts[1], starts
+        assert (peer.info()["repeated"] > 0) == repeats
+
+
+def test_clock(peer):
+    """The clock in the arrival reports starts again every 12 days."""
+    call = Call(peer)
+    assert call.run()["state"] == 2
+    _, outbound = call.browser.sessions()
+    wrap = (1 << 24) * 64000
+    ahead = wrap - call.now - 3_000_000
+    rates, reported = [], 0
+    for step in range(3000):
+        call.now += 2000
+        if step % 16 == 0:
+            peer.call("f", struct.pack("<qqc", 640, 360, b"n" if step < 2000 else b"m"), call.now)
+        arrived = []
+        for _, data in peer.poll(call.now)[0]:
+            if data[0] < 128:
+                call.take(data)
+            elif data[1] & 127 == 108:
+                at = 16
+                while data[at] >> 4 != 4:
+                    at += 2 + (data[at] & 15)
+                arrived.append(struct.unpack(">H", data[at + 1:at + 3])[0])
+        if arrived:
+            assert arrived == list(range(arrived[0], arrived[0] + len(arrived)))
+            clock = (call.now + ahead) % wrap
+            body = struct.pack(">IIHHI", 1, 1, arrived[0], len(arrived), clock // 64000 << 8 | reported & 255)
+            body += struct.pack(">HH", 0x4000 | len(arrived), clock % 64000 // 250) + bytes(2 * len(arrived) - 2)
+            body += bytes(-len(body) % 4)
+            peer.receive(BROWSER, outbound.protect_rtcp(b"\x8f\xcd" + struct.pack(">H", len(body) // 4) + body), call.now)
+            reported += 1
+        rates.append(peer.info()["arriving"])
+        assert peer.info()["waiting"] < 5000
+    assert min(rates[600:1400]) > 1_000_000, "before"
+    assert min(rates[1800:2000]) > 1_000_000, "after"
+    assert max(rates[2600:]) < 500_000, "quiet"
 
 
 def test_repeats(peer):
