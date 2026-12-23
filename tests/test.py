@@ -546,13 +546,39 @@ def test_channels(peer):
     a.send(a.opening(11, 5, b"new"), a.data(12, 5, 1, 56, b"\0"))
     assert peer.messages() == [(5, "new", "")] and peer.send(5, "hello")
     # Who does not take the messages gets no more than there is room for.
-    for i in range(13, 200):
+    for i in range(13, 1100):
         a.send(a.data(i, 3, 0, 51, b"flood", 7))
     done, _, room = a.report()
-    assert done == 140 and room < 1100, (done, room)
-    assert len(peer.messages()) == 128
-    a.send(a.data(141, 3, 0, 51, b"flood", 7))
-    assert a.report()[0] == 141 and a.report()[2] > 100_000
+    assert done == 1036 and room < 1100, (done, room)
+    assert len(peer.messages()) == 1024
+    a.send(a.data(1037, 3, 0, 51, b"flood", 7))
+    assert a.report()[0] == 1037 and a.report()[2] > 100_000
+
+    # One lost packet holds up many small messages, and every second one is a
+    # position that the browser gives up on.
+    a = Association(peer)
+    a.send(a.opening(0, 1, b"keys"), a.opening(1, 3, b"moves", 0x81))
+    for i in range(150):
+        a.send(a.data(3 + 2 * i, 1, 2 + i, 51, b"key %d" % i))
+    assert a.report()[:2] == (1, [(k, k) for k in range(2, 302, 2)]) and peer.messages() == []
+    a.send(a.data(2, 1, 1, 51, b"lost"), chunk(192, 0, struct.pack(">I", (a.first + 300) & 0xFFFFFFFF)))
+    assert a.report()[:2] == (301, [])
+    assert [m[2] for m in peer.messages()] == ["lost"] + [f"key {i}" for i in range(150)]
+    # The same the other way: nothing is refused while the first is missing.
+    a.chunks.clear()
+    for i in range(300):
+        assert peer.send(1, f"back {i}")
+        a.poll()
+    a.poll(later=2_000_000)
+    for _ in range(100):
+        got = {(struct.unpack(">I", c[2][:4])[0] - a.theirs) & 0xFFFFFFFF: c[2][12:] for c in a.chunks if c[0] == 0}
+        done = 1
+        while done + 1 in got:
+            done += 1
+        if done == 301:
+            break
+        a.send(chunk(3, 0, struct.pack(">IIHH", (a.theirs + done) & 0xFFFFFFFF, 100_000, 0, 0)))
+    assert [got[i + 2] for i in range(300)] == [b"back %d" % i for i in range(300)]
 
     call = Call(peer)
     assert "m=application 0 " in call.answer and "sctp-port" not in call.answer

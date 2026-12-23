@@ -144,7 +144,7 @@ class Case:
             assert self.peer.info()["state"] != 3, self.peer.info()
         self.started = start = loop.time()
         frame, sound = 0, 0
-        while loop.time() - start < self.seconds:
+        while loop.time() - start < self.seconds or (self.busy() and loop.time() - start < 30):
             passed = loop.time() - start
             if passed >= frame / self.fps:
                 frame = int(passed * self.fps) + 1
@@ -166,6 +166,10 @@ class Case:
 
     def step(self):
         pass
+
+    def busy(self):
+        """Whether to go on after the usual time."""
+        return False
 
     async def end(self):
         pass
@@ -315,7 +319,7 @@ class Channel(Case):
 
     def __init__(self):
         super().__init__()
-        self.keys, self.moves = [], []
+        self.keys, self.moves, self.back = [], [], []
 
     def step(self):
         for channel, name, data in self.peer.messages():
@@ -324,7 +328,13 @@ class Channel(Case):
                 continue
             if name == "keys":
                 self.keys.append(data)
-            assert self.peer.send(channel, data)
+            self.back.append((channel, data))
+        # What does not fit now has to wait.
+        while self.back and self.peer.send(*self.back[0]):
+            self.back.pop(0)
+
+    def busy(self):
+        return not self.reports or 0 not in self.reports[-1][1]["talk"]["echoes"]
 
     def check(self):
         super().check()

@@ -11,8 +11,12 @@ import os;
 import binary;
 
 const MAX_DATA: i64 = 16384;        // the longest message, which the answer tells the browser
-const IN_SLOTS: i64 = 128;
-const OUT_SLOTS: i64 = 64;
+// Pieces, not bytes: a mouse sends many tiny messages, and while one is missing
+// all later ones wait here.
+const IN_SLOTS: i64 = 1024;
+const OUT_SLOTS: i64 = 512;
+const MAX_WINDOW: i64 = 70400;
+const MAX_BLOCKS: i64 = 200;        // runs of arrived pieces in one report
 const PIECE: i64 = 1100;            // bytes of a message in one packet
 const SCTP_PACKET: i64 = 1150;
 const MAX_CHANNELS: i64 = 16;
@@ -87,7 +91,7 @@ struct Sctp {
 
     in_first: u32 = 0,              // the browser's number for our 0
     in_done: i64 = -1,              // everything up to here has arrived
-    pieces: InPiece[128] = [InPiece {}; 128],
+    pieces: InPiece[1024] = [InPiece {}; 1024],
     held: i64 = 0,
     report: bool = false,
 
@@ -95,7 +99,7 @@ struct Sctp {
     out_done: i64 = -1,             // everything up to here has reached the browser
     out_sent: i64 = 0,
     out_made: i64 = 0,
-    out: OutPiece[64] = [OutPiece {}; 64],
+    out: OutPiece[512] = [OutPiece {}; 512],
     flying: i64 = 0,                // bytes
     room: i64 = 0,                  // that the browser has left
     window: i64 = 4400,             // that the connection takes
@@ -257,7 +261,7 @@ fn whole(s: const Sctp&, i: i64) -> i64 {
     if s.pieces[i].flags & FIRST == 0 { return 0; }
     for k in IN_SLOTS {
         let x .= s.pieces[(n + k) % IN_SLOTS];
-        if !x.held || x.number != n + k || x.stream != s.pieces[i].stream { return 0; }
+        if !x.held || x.number != n + k || x.stream != s.pieces[i].stream || (k > 0 && x.flags & FIRST != 0) { return 0; }
         if x.flags & LAST != 0 { return k + 1; }
     }
     return 0;
@@ -272,7 +276,7 @@ fn take_skip(s: Sctp&, body: const u8[:]) {
     s.in_done = to;
     while s.pieces[(s.in_done + 1) % IN_SLOTS].number == s.in_done + 1 { s.in_done += 1; }
     // Keep only messages that are complete.
-    var keep: bool[128] = [false; 128];
+    var keep: bool[1024] = [false; 1024];
     for i in IN_SLOTS { if s.pieces[i].held { for k in whole(s, i) { keep[(i + k) % IN_SLOTS] = true; } } }
     for i in IN_SLOTS { if !keep[i] && s.pieces[i].number <= to { drop_piece(s, i); } }
     var at: i64 = 4;
@@ -309,7 +313,9 @@ fn next_whole(s: const Sctp&, control: bool) -> i64 {
 }
 
 fn take_whole(s: Sctp&, i: i64, out: u8[..16384]&) -> bool {
-    let first = s.pieces[i];
+    let stream = s.pieces[i].stream;
+    let order = s.pieces[i].order;
+    let ordered = s.pieces[i].flags & UNORDERED == 0;
     let count = whole(s, i);
     var fits = true;
     out.clear();
@@ -319,9 +325,9 @@ fn take_whole(s: Sctp&, i: i64, out: u8[..16384]&) -> bool {
         if out.len + x.data.len <= MAX_DATA { out.append(x.data); } else { fits = false; }
         drop_piece(s, slot);
     }
-    let c = find_channel(s, first.stream);
-    if c >= 0 && first.flags & UNORDERED == 0 {
-        let next = (first.order + 1) & 0xffff;
+    let c = find_channel(s, stream);
+    if c >= 0 && ordered {
+        let next = (order + 1) & 0xffff;
         if is_later(next, s.channels[c].next_in) { s.channels[c].next_in = next; }
     }
     // Taking a message out makes room, which the browser may be waiting for.
@@ -452,7 +458,7 @@ fn take_report(s: Sctp&, now: i64, body: const u8[:]) {
     for i in blocks {
         let from = done + binary::u16be(body, 12 + 4 * i);
         let to = done + binary::u16be(body, 14 + 4 * i);
-        if from > to || to >= s.out_sent { return; }
+        if from < done + 2 || from > to || to >= s.out_sent { return; }
         var k = from;
         while k <= to { note_arrived(s, now, k); k += 1; }
         highest = max(highest, to);
@@ -481,7 +487,7 @@ fn note_arrived(s: Sctp&, now: i64, n: i64) {
         s.round_trip = if s.round_trip == 0 { trip } else { (s.round_trip * 7 + trip) / 8 };
         s.patience = clamp(s.round_trip * 3, 300000, 10000000);
     }
-    s.window = min(s.window + (if s.window < 40000 { x.data.len } else { PIECE * x.data.len / s.window }), OUT_SLOTS * PIECE);
+    s.window = min(s.window + (if s.window < 40000 { x.data.len } else { PIECE * x.data.len / s.window }), MAX_WINDOW);
 }
 
 fn give_up(s: Sctp&, n: i64) {
@@ -576,7 +582,7 @@ fn write_arrived(s: const Sctp&, out: u8[>..]&) {
     // The runs beyond the first gap.
     var blocks: i64 = 0;
     var k: i64 = 2;
-    while k <= IN_SLOTS && blocks < 32 {
+    while k <= IN_SLOTS && blocks < MAX_BLOCKS {
         if s.pieces[(s.in_done + k) % IN_SLOTS].number != s.in_done + k { k += 1; continue; }
         let from = k;
         while k < IN_SLOTS && s.pieces[(s.in_done + k + 1) % IN_SLOTS].number == s.in_done + k + 1 { k += 1; }
@@ -585,8 +591,9 @@ fn write_arrived(s: const Sctp&, out: u8[>..]&) {
         blocks += 1;
         k += 1;
     }
+    out[at + 2] = ((16 + 4 * blocks) >> 8) as! u8;
+    out[at + 3] = ((16 + 4 * blocks) & 255) as! u8;
     out[at + 13] = blocks as! u8;
-    out[at + 3] = (16 + 4 * blocks) as! u8;
 }
 
 // Asks to close our side of streams, until the browser confirms it.
