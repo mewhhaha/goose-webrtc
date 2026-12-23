@@ -17,6 +17,7 @@ const IN_SLOTS: i64 = 1024;
 const OUT_SLOTS: i64 = 512;
 const MAX_WINDOW: i64 = 70400;
 const MAX_BLOCKS: i64 = 200;        // runs of arrived pieces in one report
+const MAX_REQUEST: i64 = 52;        // bytes that ask to close streams
 const PIECE: i64 = 1100;            // bytes of a message in one packet
 const SCTP_PACKET: i64 = 1150;
 const MAX_CHANNELS: i64 = 16;
@@ -579,10 +580,11 @@ fn write_arrived(s: const Sctp&, out: u8[>..]&) {
     binary::write_u32be(out, wrapped(s.in_done, s.in_first));
     binary::write_u32be(out, ((IN_SLOTS - s.held) * PIECE) as u32);
     binary::write_u32be(out, 0);
-    // The runs beyond the first gap.
+    // The runs beyond the first gap, as far as they fit.
+    let most = min(MAX_BLOCKS, (SCTP_PACKET - MAX_REQUEST - out.len) / 4);
     var blocks: i64 = 0;
     var k: i64 = 2;
-    while k <= IN_SLOTS && blocks < MAX_BLOCKS {
+    while k <= IN_SLOTS && blocks < most {
         if s.pieces[(s.in_done + k) % IN_SLOTS].number != s.in_done + k { k += 1; continue; }
         let from = k;
         while k < IN_SLOTS && s.pieces[(s.in_done + k + 1) % IN_SLOTS].number == s.in_done + k + 1 { k += 1; }
