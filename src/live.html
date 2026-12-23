@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Live view</title>
+<style>
+  body { margin: 0; background: #111; color: #ccc; font: 14px system-ui; }
+  video { display: block; width: 100vw; height: calc(100vh - 40px); object-fit: contain; }
+  p { margin: 0; padding: 10px; }
+</style>
+<video id="view" autoplay playsinline muted controls></video>
+<p id="status">Connecting</p>
+<script>
+const show = text => { document.getElementById('status').textContent = text; };
+(async () => {
+  const pc = new RTCPeerConnection();
+  // Frees the place at once instead of after a timeout.
+  addEventListener('pagehide', () => pc.close());
+  const stream = new MediaStream();
+  document.getElementById('view').srcObject = stream;
+  pc.ontrack = e => stream.addTrack(e.track);
+  pc.onconnectionstatechange = () => show(pc.connectionState);
+  pc.addTransceiver('video', {direction: 'recvonly'});
+  pc.addTransceiver('audio', {direction: 'recvonly'});
+  await pc.setLocalDescription();
+  const answer = await fetch('/offer', {method: 'POST', body: pc.localDescription.sdp});
+  if (!answer.ok) throw new Error(await answer.text());
+  await pc.setRemoteDescription({type: 'answer', sdp: await answer.text()});
+  const link = pc.getReceivers()[0].transport;
+  link.onstatechange = () => { if (link.state == 'closed') show('The stream has ended'); };
+})().catch(e => show(String(e)));
+</script>
