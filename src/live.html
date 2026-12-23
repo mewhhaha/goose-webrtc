@@ -21,7 +21,7 @@ const show = text => { document.getElementById('status').textContent = text; };
   pc.addTransceiver('video', {direction: 'recvonly'});
   pc.addTransceiver('audio', {direction: 'recvonly'});
   await pc.setLocalDescription();
-  const answer = await fetch('/offer', {method: 'POST', body: pc.localDescription.sdp});
+  const answer = await fetch('offer', {method: 'POST', body: pc.localDescription.sdp});
   if (!answer.ok) throw new Error(await answer.text());
   await pc.setRemoteDescription({type: 'answer', sdp: await answer.text()});
   const link = pc.getReceivers()[0].transport;

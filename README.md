@@ -18,8 +18,23 @@ independently reviewed yet, and neither has this library**.
 ```
 
 This shows a moving test picture with a tone, to up to four viewers at once.
-[src/live.goose](src/live.goose) is all of it: the web server that swaps the
-session descriptions, the encoder and the loop that sends.
+[src/live.goose](src/live.goose) has the encoder and the loop that sends, and
+[src/room.goose](src/room.goose) the web server that swaps the session
+descriptions.
+
+To show your real screen, with the sound that the computer plays:
+
+```sh
+./build.sh src/screen.goose
+./build/screen                # asks what to share, then prints an address
+./build/screen 8080 SOURCE    # or captures a PipeWire node without asking
+```
+
+[src/screen.goose](src/screen.goose) captures with
+[goose-pipewire](https://github.com/mewhhaha/goose-pipewire). The page opens
+only on the same computer, at an address that other users cannot guess. It was
+tested with a private PipeWire server and a stand-in for the desktop's dialog,
+not yet on a real GNOME or KDE desktop.
 
 ## Use
 
@@ -116,12 +131,16 @@ python3 -m venv .venv && .venv/bin/python -m pip install -r tests/requirements.t
 ./build.sh
 .venv/bin/python tests/test.py       # vectors, libsrtp, OpenSSL and hostile input
 .venv/bin/python tests/browser.py    # needs Node with Playwright and its Chromium
+./tests/build_source.sh              # needs PipeWire's headers
+.venv/bin/python tests/screen.py     # needs PipeWire, WirePlumber and python3-dbus too
 ```
 
-Both run the `wtime-aot` build. `test.py` connects to OpenSSL's DTLS, checks
+The first two run the `wtime-aot` build. `test.py` connects to OpenSSL's DTLS, checks
 the packets with libsrtp, and sends thousands of broken offers, handshakes and
 reports. `browser.py` streams to Chromium over simulated connections and reads
-the delay from the picture.
+the delay from the picture. `screen.py` runs the native `build/screen` against
+a private PipeWire server and watches it in Chromium. Set `SYSTEM_PYTHON` if
+`/usr/bin/python3` is not the one that has python3-dbus.
 
 ## Patents
 

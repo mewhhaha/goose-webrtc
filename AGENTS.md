@@ -23,6 +23,8 @@ Run this at both `GOOSE_OPT=-O0` and `-O2`:
 ./build.sh
 .venv/bin/python tests/test.py
 .venv/bin/python tests/browser.py
+./tests/build_source.sh
+.venv/bin/python tests/screen.py
 ```
 
 `TRACE=1` prints how the estimate, the queue and the delays developed. After a

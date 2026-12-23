@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds Goose programs. Everything that needs no sockets goes to
 # build/<name>.wasm and a standalone build/<name>.elf. Programs that import
-# webrtc.sys go through Clang to build/<name>, since wtime-aot cannot open
-# sockets yet.
+# room or webrtc.sys go through Clang to build/<name>, since wtime-aot cannot
+# open sockets yet.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [[ $(uname -sm) != "Linux x86_64" ]]; then
@@ -45,9 +45,10 @@ else
     wtime_bin="$unpacked/wtime-aot"
 fi
 
-# goose-crypto, which the library needs, and goose-h264, which the example and
-# the tests use. Set CRYPTO or H264 to try another checkout.
+# goose-crypto, which the library needs, and what the examples and the tests
+# use. Set CRYPTO, H264 or PIPEWIRE to try another checkout.
 crypto_commit=5f723fa5523730dd219c5d6da329c6effd03e5f1
+pipewire_commit=7c4e5da96b2ba210d3d37d655ea900c70f11955a
 h264_commit=e3519b7c383ed2169892e34c5709abab9cf7c28d
 if [[ -z "${CRYPTO:-}" ]]; then
     unpack "https://codeload.github.com/mewhhaha/goose-crypto/tar.gz/$crypto_commit" e4e4911c5ca9f4a26dd95941826f8ae6ad9e8040620154cacf076ec78d521925
@@ -57,21 +58,26 @@ if [[ -z "${H264:-}" ]]; then
     unpack "https://codeload.github.com/mewhhaha/goose-h264/tar.gz/$h264_commit" a30fdcccaa597ffa62164cbb7e87f0ddc4d254759e0adcaa5d6c6518153faf6a
     H264="$unpacked/goose-h264-$h264_commit"
 fi
+if [[ -z "${PIPEWIRE:-}" ]]; then
+    unpack "https://codeload.github.com/mewhhaha/goose-pipewire/tar.gz/$pipewire_commit" ce38d1c85d3238771e493b38d9faa4b6c251221d270bd0b2e7ffb53655f64bbd
+    PIPEWIRE="$unpacked/goose-pipewire-$pipewire_commit"
+fi
 
 # goosew looks for imports next to the main file, so put them all there.
 stage=build/stage
 rm -rf -- "$stage"
 mkdir "$stage"
-cp -r src/. "$CRYPTO/src/crypto" "$H264/src/h264" "$stage"
+cp -r src/. "$CRYPTO/src/crypto" "$H264/src/h264" "$PIPEWIRE/src/pipewire" "$stage"
 cp tests/*.goose "$stage"
+cp "$PIPEWIRE/tests/server.py" "$PIPEWIRE/tests/portal.py" "$stage"     # for tests/screen.py
 
-if [[ $# == 0 ]]; then set -- tests/driver.goose src/live.goose; fi
+if [[ $# == 0 ]]; then set -- tests/driver.goose src/live.goose src/screen.goose; fi
 for source in "$@"; do
     name=${source##*/}
     name=${name%.goose}
-    if grep -q '^import webrtc\.sys;' "$source"; then
+    if grep -qE '^import (webrtc\.sys|room);' "$source"; then
         "$goosew_bin" "$stage/$name.goose" --target native "$opt" -o "build/$name.c"
-        "${CC:-clang}" "$opt" -w "build/$name.c" -o "build/$name" -lm -ldl -lpthread
+        "${CC:-clang}" "$opt" -w "build/$name.c" -o "build/$name" -lm -ldl -lpthread -l:libatomic.so.1
         continue
     fi
     # Sparse stacks give each data stack plain addresses, which the
