@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - run: >
-          sudo apt-get update && sudo apt-get install -y clang dbus-daemon libatomic1 libpipewire-0.3-dev
+          sudo apt-get update && sudo apt-get install -y clang dbus-daemon libpipewire-0.3-dev
           pipewire pipewire-bin python3-dbus python3-gi wireplumber
       - run: python3 -m venv .venv && .venv/bin/python -m pip install -r tests/requirements.txt
       - run: ./build.sh tests/driver.goose tests/bench.goose src/live.goose src/screen.goose

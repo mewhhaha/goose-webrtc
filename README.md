@@ -16,7 +16,7 @@ independently reviewed yet, and neither has this library**.
 ## Try it
 
 ```sh
-./build.sh src/live.goose     # Linux x86-64, needs Clang
+./build.sh src/live.goose     # Linux x86-64
 ./build/live                  # then open http://localhost:8080
 ```
 
@@ -102,9 +102,15 @@ while webrtc::next_packet(p, now, to, datagram) { webrtc::udp_send(socket, to, d
 - `add_candidate` takes addresses that the browser finds after its offer.
 
 [src/webrtc/sys.goose](src/webrtc/sys.goose) has the sockets, and is the only
-file that calls the operating system. It needs a native build, `goosew --target
-native` and then Clang, because `wtime-aot` cannot open sockets yet.
-Everything else also runs as a `wtime-aot` program.
+file that calls the operating system. It does so through the
+[Linux host](https://github.com/mewhhaha/goose-to-wasm/tree/main/host/linux) of
+goose-to-wasm, which `wtime-aot --host` links into the program. Copy the host's
+`linux.goose` next to your main file too. [build.sh](build.sh) has the exact
+commands. No C compiler is needed.
+
+Such programs have one thread. PipeWire drops sound that nobody takes within
+20 ms, so [src/screen.goose](src/screen.goose) takes it between the rows of a
+picture that it encodes.
 
 ### In the browser
 
@@ -156,10 +162,11 @@ python3 -m venv .venv && .venv/bin/python -m pip install -r tests/requirements.t
 .venv/bin/python tests/screen.py     # needs PipeWire, WirePlumber and python3-dbus too
 ```
 
-The first two run the `wtime-aot` build. `test.py` connects to OpenSSL's DTLS, checks
+Only the tests need a C compiler, for a source of pictures that uses PipeWire's
+own library. `test.py` connects to OpenSSL's DTLS, checks
 the packets with libsrtp, and sends thousands of broken offers, handshakes and
 reports. `browser.py` streams to Chromium over simulated connections and reads
-the delay from the picture. `screen.py` runs the native `build/screen` against
+the delay from the picture. `screen.py` runs `build/screen` against
 a private PipeWire server and watches it in Chromium. Set `SYSTEM_PYTHON` if
 `/usr/bin/python3` is not the one that has python3-dbus.
 

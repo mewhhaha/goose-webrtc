@@ -1,8 +1,9 @@
 // A screen for tests/screen.py, built on libpipewire: 30 pictures a second
 // with the time along the top, as draw_scene in src/scene.goose has it.
 //
-//   source NAME moving|still|resize
+//   source NAME moving|still|resize|large
 //
+// `large` changes every pixel of a big picture, which takes long to encode.
 // `still` stops after one picture, as desktops do when nothing changes.
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
@@ -14,7 +15,7 @@ struct data {
 	struct pw_main_loop *loop;
 	struct pw_stream *stream;
 	struct spa_source *timer;
-	int w, h, still, resize;
+	int w, h, still, resize, large;
 	uint32_t made;
 };
 
@@ -33,7 +34,13 @@ static void on_process(void *u)
 	clock_gettime(CLOCK_REALTIME, &t);
 	uint32_t ms = t.tv_sec * 1000ull + t.tv_nsec / 1000000;
 	int cell = d->w / 24;
-	box(d, out->data, 0, 0, d->w, d->h, 0x305878);
+	if (d->large) {
+		uint32_t *p = out->data, x = d->made + 1;
+		for (int i = 0; i < d->w * d->h; i += 4) {
+			x = x * 1664525 + 1013904223;
+			p[i] = p[i + 1] = p[i + 2] = p[i + 3] = x >> 8 & 0x3f3f3f;
+		}
+	} else box(d, out->data, 0, 0, d->w, d->h, 0x305878);
 	for (int i = 0; i < 24; i++) box(d, out->data, i * cell, 0, cell, cell, ms >> (23 - i) & 1 ? 0xffffff : 0);
 	box(d, out->data, ms / 4 % (d->w - 100), d->h / 2, 100, 100, 0xf0c040);
 	*out->chunk = (struct spa_chunk){ .offset = 0, .size = d->w * d->h * 4, .stride = d->w * 4 };
@@ -104,6 +111,8 @@ int main(int argc, char **argv)
 	pw_init(&argc, &argv);
 	d.still = !strcmp(argv[2], "still");
 	d.resize = !strcmp(argv[2], "resize");
+	d.large = !strcmp(argv[2], "large");
+	if (d.large) { d.w = 1920; d.h = 1080; }
 	d.loop = pw_main_loop_new(NULL);
 	struct pw_loop *l = pw_main_loop_get_loop(d.loop);
 	pw_loop_add_signal(l, SIGTERM, quit, &d);
