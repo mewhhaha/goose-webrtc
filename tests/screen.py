@@ -76,6 +76,10 @@ const watch = async seconds => {
 })().catch(e => { console.error(e); process.exit(1); });
 """
 
+# Without optimization, encoding fills a processor and the rate shows only how
+# fast that is. What we send must then still flow: no waiting and no long gaps.
+OPTIMIZED = os.environ.get("GOOSE_OPT") != "-O0"
+
 # Moves the mouse over the page and types, and prints what the page showed.
 USE = r"""
 const {chromium} = require('playwright');
@@ -146,9 +150,13 @@ class Screen(unittest.TestCase):
 
     def check_moving(self, view, seconds):
         late = [d for at, d, *_ in view["shown"] if at > 2000]
+        times = [2000] + [at for at, *_ in view["shown"] if 2000 < at < seconds * 1000] + [seconds * 1000]
+        gap = max(b - a for a, b in zip(times, times[1:]))
         print(f"{len(late)} pictures, delay {statistics.median(late):.0f} ms, 95% within {sorted(late)[int(len(late) * .95)]} ms, "
-              f"tone {view['hertz']:.0f} Hz at {view['level'] or -999:.0f} dB", flush=True)
-        self.assertGreater(len(late), (seconds - 2) * 30 * 0.8)
+              f"longest gap {gap:.0f} ms, tone {view['hertz']:.0f} Hz at {view['level'] or -999:.0f} dB", flush=True)
+        if OPTIMIZED:
+            self.assertGreater(len(late), (seconds - 2) * 30 * 0.8)
+        self.assertLess(gap, 500)
         self.assertLess(statistics.median(late), 150)
         self.assertEqual(view["status"], "connected")
 

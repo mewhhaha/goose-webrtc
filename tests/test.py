@@ -564,6 +564,11 @@ def test_channels(peer):
     a.send(a.data(2, 1, 1, 51, b"lost"), chunk(192, 0, struct.pack(">I", (a.first + 300) & 0xFFFFFFFF)))
     assert a.report()[:2] == (301, [])
     assert [m[2] for m in peer.messages()] == ["lost"] + [f"key {i}" for i in range(150)]
+    # A long report shares a packet with a long answer, which `poll` measures.
+    for i in range(220):
+        a.send(a.data(303 + 2 * i, 3, 0, 51, b"x", 7))
+    a.send(a.data(303, 3, 0, 51, b"x", 7), chunk(4, 0, b"h" * 560))
+    assert any(c[0] == 5 and len(c[2]) == 560 for c in a.chunks) and len(a.report()[1]) > 100
     # The same the other way: nothing is refused while the first is missing.
     a.chunks.clear()
     for i in range(300):
