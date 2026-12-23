@@ -77,11 +77,11 @@ fn main() {
         let op, _a = binary::read_u8(r);
         let now, _b = binary::read_i64le(r);
         if op == 'o' {
-            // The bitrate to start with, the highest, and whether sound is Opus.
+            // The bitrate to start with, the highest, and bits for Opus and data channels.
             let bitrate, _c = binary::read_i64le(r);
             let most, _e = binary::read_i64le(r);
             let opus, _d = binary::read_u8(r);
-            assert(webrtc::open(p, identity, webrtc::Settings { bitrate: bitrate, max_bitrate: most, opus: opus != 0, timeout_ms: 5000, .. }));
+            assert(webrtc::open(p, identity, webrtc::Settings { bitrate: bitrate, max_bitrate: most, opus: opus & 1 != 0, channels: opus & 2 != 0, timeout_ms: 5000, .. }));
         } else if op == 'l' { webrtc::add_address(p, read_address(r)); }
         else if op == 'd' { webrtc::discover(p, now, read_address(r)); }
         else if op == 'a' {
@@ -125,6 +125,23 @@ fn main() {
             while r.pos + 4 <= command.len { let v, _e = binary::read_f32le(r); samples.push(v); }
             webrtc::send_sound(p, now, samples, channels, rate);
         } else if op == 'p' { webrtc::send_opus(p, now, command[r.pos..], 960); }
+        else if op == 'm' {
+            // All messages: channel, text or not, the sizes of its name and the message, both.
+            var m = webrtc::Message {};
+            while webrtc::read_message(p, m) {
+                let name = webrtc::channel_name(p, m.channel);
+                binary::write_u16le(out, m.channel as u16);
+                out.push(if m.text { 1 } else { 0 });
+                out.push(name.len as u8);
+                binary::write_u32le(out, m.data.len as u32);
+                out.append(name);
+                out.append(m.data);
+            }
+        } else if op == 'g' {
+            let channel, _c = binary::read_u16le(r);
+            let text, _d = binary::read_u8(r);
+            out.push(if webrtc::send_message(p, channel, text != 0, command[r.pos..]) { 1 } else { 0 });
+        }
         else if op == 'x' {
             webrtc::close(p) { to, data => write_packet(out, to, data); };
         } else if op == 'n' {

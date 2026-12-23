@@ -1,4 +1,5 @@
-// One viewer: a connection that sends live video and sound to a browser.
+// One viewer: a connection that sends live video and sound to a browser, and
+// carries messages both ways.
 //
 // A Peer does no input or output of its own. Its owner hands it datagrams with
 // `receive` and sends the ones that `next_packet` returns, from one UDP socket
@@ -15,6 +16,7 @@ import webrtc.certificate;
 import webrtc.dtls;
 import webrtc.rtcp;
 import webrtc.rtp;
+import webrtc.sctp;
 import webrtc.sdp;
 import webrtc.speed;
 import webrtc.srtp;
@@ -29,6 +31,7 @@ struct Settings {
     max_bitrate: i64 = 20000000,
     level: i64 = 40,                // of the H.264 stream: 40 is 1080p30
     opus: bool = false,             // sound comes as Opus packets, not samples
+    channels: bool = false,         // let the page open data channels
     timeout_ms: i64 = 15000,        // silence after which the viewer is gone
 }
 
@@ -73,6 +76,8 @@ struct Peer {
     dtls: Dtls = Dtls {},
     has_video: bool = false,
     has_audio: bool = false,
+    has_data: bool = false,
+    data: Sctp = Sctp {},
     opus: bool = false,
     video: Track = Track {},
     again: Track = Track {},        // repeats lost video packets
@@ -188,6 +193,13 @@ fn accept(p: Peer&, now: i64, offer_text: const u8[:], answer_out: u8[>..]&) -> 
     if o.lite { close_with(p, "ICE lite offers are not supported"); return false; }
     var taken = false;
     for &m in o.media {
+        if m.data && m.port > 0 && m.mid.len > 0 && !p.has_data && p.set.channels && (!taken || o.bundled) {
+            if !sctp_open(p.data, m.port) { close_with(p, "no random numbers"); return false; }
+            m.accepted = true;
+            p.has_data = true;
+            taken = true;
+            continue;
+        }
         if !m.receives || !m.muxed || m.mid.len == 0 || (taken && !o.bundled) { continue; }
         if m.video && m.codec != NO_CODEC && !p.has_video {
             m.accepted = true;
@@ -216,7 +228,7 @@ fn accept(p: Peer&, now: i64, offer_text: const u8[:], answer_out: u8[>..]&) -> 
     let ours = AnswerSettings {
         ufrag: p.ufrag, password: p.password, fingerprint: print_of,
         session: (p.video.ssrc as u64) & 0x7fffffff, video_ssrc: p.video.ssrc, resend_ssrc: p.again.ssrc,
-        audio_ssrc: p.audio.ssrc, level: p.set.level,
+        audio_ssrc: p.audio.ssrc, level: p.set.level, longest: MAX_DATA,
     };
     write_answer(answer_out, o, ours, p.local[..]);
     crypto::copy_bytes(p.dtls.fingerprint, o.fingerprint);
@@ -274,7 +286,7 @@ fn receive(p: Peer&, now: i64, from: const Address&, data: const u8[:]) {
     for x in p.paths { if x.valid && same_address(x.address, from) { known = true; } }
     if !known || p.path < 0 { return; }
     if data[0] >= 20 && data[0] <= 63 {
-        dtls_receive(p.dtls, p.identity, now, data);
+        dtls_receive(p.dtls, p.identity, now, data) { content => if p.has_data { sctp_receive(p.data, now, content); } };
         if p.dtls.step == Step.Failed { close_with(p, p.dtls.problem); return; }
         if p.dtls.step == Step.Done && p.state == State.Connecting {
             let keys = srtp_pair(p.dtls);
@@ -478,6 +490,24 @@ fn put_sound(p: Peer&, time: i64, data: const u8[:], count: i64) {
     p.sound_clock += count;
 }
 
+// Gives the next message that the page sent on a data channel. The page opens
+// the channels, and `channel_name` tells them apart.
+fn read_message(p: Peer&, m: Message&) -> bool { return p.has_data && p.state == State.Connected && next_message(p.data, m); }
+
+// The name that the page gave a channel, or an empty text if it is not open.
+fn channel_name(p: const Peer&, channel: i64) -> const u8[:] {
+    let i = find_channel(p.data, channel);
+    return if i < 0 { "" } else { p.data.channels[i].name[..] };
+}
+
+// Sends the page a message of up to 16 KB. False if the channel is not open or
+// too much is waiting already.
+fn send_message(p: Peer&, channel: i64, text: bool, data: const u8[:]) -> bool {
+    if !p.has_data || p.state != State.Connected { return false; }
+    if data.len == 0 { return queue_message(p.data, channel, if text { NO_TEXT } else { NO_BINARY }, "\0"); }
+    return queue_message(p.data, channel, if text { TEXT } else { BINARY }, data);
+}
+
 fn sound_time(p: const Peer&, now: i64) -> u32 {
     return p.audio.base + ((now - p.sound_start) * p.sound_rate / 1000000) as! u32;
 }
@@ -558,6 +588,10 @@ fn next_packet(p: Peer&, now: i64, to: Address&, out: u8[>..]&) -> bool {
         p.audio.octets += out.len - p.audio.head.len;
         protect_rtp(p.rtp, out, p.audio.head.len, index);
         return true;
+    }
+    if p.has_data {
+        var packet: u8[>..] = [];
+        if sctp_next(p.data, now, packet) { dtls_send(p.dtls, packet, out); return true; }
     }
     if now >= p.report_at {
         p.report_at = now + 1000000;
@@ -656,6 +690,7 @@ fn next_wake(p: const Peer&) -> i64 {
     if p.state != State.Connected { return at; }
     if p.sounds.len > 0 { return 0; }
     at = min(at, p.report_at);
+    if p.has_data { at = min(at, sctp_wake(p.data)); }
     if p.queue.sent < p.queue.made || p.lost.len > 0 { at = min(at, p.video_at); }
     return at;
 }

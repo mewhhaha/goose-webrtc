@@ -10,6 +10,8 @@ const NO_CODEC: i64 = -1;
 struct Media {
     video: bool = false,
     audio: bool = false,
+    data: bool = false,         // a connection for data channels
+    port: i64 = 0,              // that they use
     accepted: bool = false,
     mid: u8[..32] = [],
     head: u8[..80] = [],        // the offer's kind and protocol, to refuse it with
@@ -168,6 +170,7 @@ fn parse_offer(text: const u8[:], o: Offer&) -> const u8[:] {
             var m = Media {};
             m.video = kind == "video" && protocol == "UDP/TLS/RTP/SAVPF";
             m.audio = kind == "audio" && protocol == "UDP/TLS/RTP/SAVPF";
+            m.data = kind == "application" && protocol == "UDP/DTLS/SCTP" && rest(w) == "webrtc-datachannel";
             // Enough to refuse the section with, in the offer's own words.
             var refusal: u8[>..] = [];
             format(refusal, kind, " 0 ", protocol, " ", word(w));
@@ -239,6 +242,8 @@ fn read_attribute(line: const u8[:], o: Offer&, current: i64) {
     let m .= o.media[current];
     let mid, is_mid = after(line, "mid:");
     if is_mid { copy_text(m.mid, mid); return; }
+    let port, is_port = after(line, "sctp-port:");
+    if is_port { m.port = max(number(port, 65535), 0); return; }
     if line == "rtcp-mux" { m.muxed = true; return; }
     if line == "sendonly" || line == "inactive" { m.receives = false; return; }
     let extension, is_extension = after(line, "extmap:");
@@ -290,6 +295,7 @@ struct AnswerSettings {
     resend_ssrc: u32,
     audio_ssrc: u32,
     level: i64,                 // of the H.264 stream, 40 for level 4.0
+    longest: i64,               // message on a data channel
 }
 
 // Writes the answer. Sections that were not accepted are refused, and all the
@@ -305,17 +311,22 @@ fn write_answer(out: u8[>..]&, o: const Offer&, s: const AnswerSettings&, candid
             if m.mid.len > 0 { format(out, "a=mid:", m.mid, "\r\n"); }
             continue;
         }
-        let kind: const u8[:] = if m.video { "video" } else { "audio" };
-        format(out, "m=", kind, " 9 UDP/TLS/RTP/SAVPF ", m.codec);
-        if m.resend != NO_CODEC { format(out, " ", m.resend); }
-        out.append("\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\n");
+        if m.data { out.append("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n"); }
+        else {
+            let kind: const u8[:] = if m.video { "video" } else { "audio" };
+            format(out, "m=", kind, " 9 UDP/TLS/RTP/SAVPF ", m.codec);
+            if m.resend != NO_CODEC { format(out, " ", m.resend); }
+            out.append("\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\n");
+        }
         format(out, "a=ice-ufrag:", s.ufrag, "\r\na=ice-pwd:", s.password, "\r\na=fingerprint:sha-256 ");
         for b, i in s.fingerprint {
             if i > 0 { out.push(':'); }
             out.push(HEX[(b >> 4) as i64]);
             out.push(HEX[(b & 15) as i64]);
         }
-        format(out, "\r\na=setup:active\r\na=mid:", m.mid, "\r\na=sendonly\r\na=rtcp-mux\r\n");
+        format(out, "\r\na=setup:active\r\na=mid:", m.mid, "\r\n");
+        if m.data { format(out, "a=sctp-port:5000\r\na=max-message-size:", s.longest, "\r\n"); }
+        else { out.append("a=sendonly\r\na=rtcp-mux\r\n"); }
         if m.mid_extension > 0 { format(out, "a=extmap:", m.mid_extension, " urn:ietf:params:rtp-hdrext:sdes:mid\r\n"); }
         if m.count_extension > 0 {
             format(out, "a=extmap:", m.count_extension, " http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n");
@@ -341,7 +352,7 @@ fn write_answer(out: u8[>..]&, o: const Offer&, s: const AnswerSettings&, candid
             if m.resend != NO_CODEC {
                 format(out, "a=ssrc:", s.resend_ssrc, " cname:goose\r\na=ssrc:", s.resend_ssrc, " msid:live video\r\n");
             }
-        } else {
+        } else if m.audio {
             if m.opus { format(out, "a=rtpmap:", m.codec, " opus/48000/2\r\na=fmtp:", m.codec, " minptime=10;stereo=1\r\n"); }
             else { format(out, "a=rtpmap:", m.codec, " PCMU/8000\r\n"); }
             if m.count_extension > 0 { format(out, "a=rtcp-fb:", m.codec, " transport-cc\r\n"); }

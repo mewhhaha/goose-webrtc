@@ -43,8 +43,8 @@ class Peer:
         assert len(head) == 4, f"the driver died with {self.process.wait()}"
         return self.process.stdout.read(struct.unpack("<I", head)[0])
 
-    def open(self, bitrate=2_500_000, opus=False, most=20_000_000):
-        self.call("o", struct.pack("<qqB", bitrate, most, opus))
+    def open(self, bitrate=2_500_000, opus=False, most=20_000_000, channels=False):
+        self.call("o", struct.pack("<qqB", bitrate, most, opus + 2 * channels))
 
     def add_address(self, address):
         self.call("l", pack_address(address))
@@ -71,6 +71,20 @@ class Peer:
 
     def opus(self, packet, now=None):
         self.call("p", packet, now)
+
+    def messages(self):
+        """What has come on data channels: number, name, text or bytes."""
+        raw, at, out = self.call("m"), 0, []
+        while at < len(raw):
+            channel, text, named, size = struct.unpack("<HBBI", raw[at:at + 8])
+            name, data = raw[at + 8:at + 8 + named].decode(), raw[at + 8 + named:at + 8 + named + size]
+            out.append((channel, name, data.decode("utf-8", "replace") if text else data))
+            at += 8 + named + size
+        return out
+
+    def send(self, channel, message):
+        text = isinstance(message, str)
+        return self.call("g", struct.pack("<HB", channel, text) + (message.encode() if text else message)) == b"\1"
 
     @staticmethod
     def packets(raw):

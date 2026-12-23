@@ -1,7 +1,9 @@
-// What the examples share: a small web server on this machine that shows the
-// page and swaps the session descriptions, and the socket for the media.
+// What the examples share: a small web server that shows the page and swaps
+// the session descriptions, and the socket for the media. Only browsers on this
+// computer can open the page, unless `--listen` names another address.
 import std;
 import os;
+import webrtc.address;
 import webrtc.peer;
 import webrtc.sys;
 
@@ -38,14 +40,56 @@ fn request_parts(text: const u8[:]) -> const u8[:], const u8[:], bool {
     return head, body, !ok || body.len >= size;
 }
 
+struct Word { text: u8[..256] = [] }
+
+// The command line without its options.
+struct Arguments {
+    listen: u8[..64] = [],          // an IPv4 address of this computer, or empty
+    input: bool = false,
+    words: Word[..4] = [],
+}
+
+// False if something is wrong with it.
+fn read_arguments(a: Arguments&) -> bool {
+    let argv = args();
+    var i: i64 = 1;
+    while i < argv.len {
+        let text = argv[i];
+        i += 1;
+        if text == "--input" { a.input = true; }
+        else if text == "--listen" {
+            if i == argv.len || argv[i].len > a.listen.cap { return false; }
+            a.listen = argv[i];
+            i += 1;
+            // One address and not all of them, since the page's origin has to be
+            // known to keep other websites out.
+            let address, ok = webrtc::parse_address(a.listen, 1);
+            if !ok || !webrtc::is_ipv4(address) || address.ip[12] == 0 { return false; }
+        } else {
+            if starts_with(text, "--") || text.len > 256 || a.words.len == a.words.cap { return false; }
+            a.words.push(Word { text: text });
+        }
+    }
+    return true;
+}
+
+// The word at a place as a number from 1 to `most`, or `fallback` if there is
+// none. 0 if it is something else.
+fn number_word(a: const Arguments&, i: i64, fallback: i64, most: i64) -> i64 {
+    if i >= a.words.len { return fallback; }
+    let v, ok = parse_int(a.words[i].text);
+    return if !ok || v < 1 || v > most { 0 } else { v };
+}
+
 root struct Room {
     identity: webrtc::Identity = webrtc::Identity {},
     web: webrtc::Socket = webrtc::Socket {},
     udp: webrtc::Socket = webrtc::Socket {},
     addresses: webrtc::Address[..8] = [],
-    origin: u8[..40] = [],          // of our own page
+    origin: u8[..100] = [],          // of our own page
     path: u8[..40] = [],            // where that page is
     peers: webrtc::Peer[>..] = [],
+    channels: bool = false,         // viewers may send messages
     callers: Caller[4] = [Caller {}; 4],
     packet: u8[>..] = [],
 }
@@ -58,19 +102,27 @@ struct Audience {
     bitrate: i64 = 1 << 40,         // of the slowest connection
 }
 
-// Opens the sockets and prints where to look. With `secret`, the address has
-// a part that other users of this machine cannot guess.
-fn open_room(r: Room&, port: i64, secret: bool) {
+// Opens the sockets and prints where to look. With `secret`, or for other
+// computers, the address has a part that nobody can guess.
+fn open_room(r: Room&, port: i64, listen: const u8[:], secret: bool) {
+    var here = webrtc::ipv4(127, 0, 0, 1, port as! u16);
+    if listen.len > 0 {
+        let address, ok = webrtc::parse_address(listen, port as! u16);
+        assert(ok);
+        here = address;
+    }
     assert(webrtc::make_identity(r.identity));
-    let web, web_error = webrtc::tcp_listen(webrtc::ipv4(127, 0, 0, 1, port as! u16));
+    let web, web_error = webrtc::tcp_listen(here);
     let udp, udp_error = webrtc::udp_open(0);
     if web_error < 0 || udp_error < 0 { print("cannot open a socket (errno ", -min(web_error, udp_error), ")"); exit(1); }
     r.web = web;
     r.udp = udp;
     webrtc::local_addresses(webrtc::local_port(udp), r.addresses);
-    format(r.origin, "http://localhost:", port);
+    format(r.origin, "http://", if listen.len > 0 { listen } else { "localhost" });
+    // Browsers leave out the usual port.
+    if port != 80 { format(r.origin, ":", port); }
     r.path.push('/');
-    if secret {
+    if secret || listen.len > 0 {
         var raw: u8[16] = [0; 16];
         assert(random_bytes(raw));
         for b in raw { format_int(r.path, b as i64, 16, 2, '0'); }
@@ -132,7 +184,7 @@ fn answer_request(r: Room&, now: i64, level: i64, fd: i32, head: const u8[:], bo
     for &p in r.peers {
         if p.state != webrtc::State.New && p.state != webrtc::State.Closed { continue; }
         var answer: u8[>..] = [];
-        webrtc::open(p, r.identity, webrtc::Settings { level: level, timeout_ms: 5000, .. });
+        webrtc::open(p, r.identity, webrtc::Settings { level: level, channels: r.channels, timeout_ms: 5000, .. });
         for a in r.addresses { webrtc::add_address(p, a); }
         if webrtc::accept(p, now, body, answer) { respond(fd, "200 OK", "application/sdp", answer); }
         else { respond(fd, "400 Bad Request", "text/plain", p.problem); }
@@ -156,6 +208,14 @@ fn audience(r: Room&, now: i64) -> Audience {
 fn show_picture(r: Room&, now: i64, picture: const u8[:]) { for &p in r.peers { webrtc::send_video(p, now, picture); } }
 fn play_sound(r: Room&, time: i64, samples: const f32[:], channels: i64, rate: i64) {
     for &p in r.peers { webrtc::send_sound(p, time, samples, channels, rate); }
+}
+
+// Hands each message from a viewer to `F`. src/live.html has their form.
+fn each_message<F>(r: Room&) {
+    var m = webrtc::Message {};
+    for i in r.peers.len {
+        while webrtc::read_message(r.peers[i], m) { if m.text { F(m.data[..]); } }
+    }
 }
 
 // Sends what is due. Returns when to do so again.

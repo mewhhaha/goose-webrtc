@@ -10,11 +10,12 @@ SOCKET_BUFFER = 1 << 21
 
 class Link(asyncio.DatagramProtocol):
     """Carries what the peer sends at `rate` bits per second, `delay` seconds
-    late, with room for `queue` seconds, and loses a share of it."""
+    late, with room for `queue` seconds, and loses a share of it. `loss_back` is
+    the share of what the browser sends."""
 
-    def __init__(self, peer, rate=1e9, delay=0.0, loss=0.0, queue=0.3, seed=1):
+    def __init__(self, peer, rate=1e9, delay=0.0, loss=0.0, queue=0.3, seed=1, loss_back=0.0):
         self.peer, self.rate, self.delay, self.loss, self.queue = peer, rate, delay, loss, queue
-        self.random = random.Random(seed)
+        self.random, self.loss_back = random.Random(seed), loss_back
         self.free = 0.0
         self.timer = None
         self.sent = self.lost = self.overflowed = self.bytes = 0
@@ -33,6 +34,8 @@ class Link(asyncio.DatagramProtocol):
         self.address = transport.get_extra_info("sockname")
 
     def datagram_received(self, data, source):
+        if self.random.random() < self.loss_back:
+            return
         self.loop.call_later(self.delay, self.arrive, data, source)
 
     def arrive(self, data, source):
