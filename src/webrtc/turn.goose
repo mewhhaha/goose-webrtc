@@ -11,6 +11,7 @@ import std;
 import os;
 import binary;
 import crypto.md5;
+import crypto.wipe;
 import webrtc.address;
 import webrtc.stun;
 
@@ -22,10 +23,11 @@ const DATA_INDICATION: i64 = 0x0017;
 const SUCCESS: i64 = 0x0100;
 const ERROR: i64 = 0x0110;
 const FIRST_CHANNEL: i64 = 0x4000;
-const MAX_REMOTES: i64 = 256;
+const MAX_REMOTES: i64 = 4096;          // as many channels as TURN has
 
 const SECOND: i64 = 1000000;
 const RENEW: i64 = 240 * SECOND;        // permissions last 5 minutes, channels 10
+const NEVER: i64 = 0x7fffffffffffffff;
 const EXPIRED: i64 = 960 * SECOND;      // when a channel can get another address
 
 enum RelayState { Off, Asking, Ready, Failed }
@@ -50,7 +52,7 @@ struct Remote {
 
 struct Relay {
     state: RelayState = RelayState.Off,
-    problem: u8[..120] = [],        // why it failed
+    problem: u8[..120] = [],        // why it failed, or cannot take more viewers
     server: Address = Address {},
     address: Address = Address {},  // where the server receives for us
     mapped: Address = Address {},   // our own address as the server sees it
@@ -65,12 +67,21 @@ struct Relay {
     taken: i64 = 0,                 // times that the socket already had an address
     ask: Ask = Ask {},
     renew_at: i64 = 0,
+    recent: i64[64] = [0; 64],      // where addresses were found, by their port
+    due: i64 = 0,                   // no channel needs anything before this
     remotes: Remote[>..] = [],
+}
+
+fn forget_secrets(r: Relay&) {
+    crypto::wipe(r.password[..]);
+    crypto::wipe(r.key);
+    r.password.clear();
 }
 
 fn relay_failed(r: Relay&, why: const u8[:]) {
     r.state = RelayState.Failed;
     r.problem = why[..min(why.len, 120)];
+    forget_secrets(r);
 }
 
 fn start_ask(r: Relay&, a: Ask&, now: i64) {
@@ -144,6 +155,7 @@ fn wants_again(r: Relay&, a: Ask&, now: i64, data: const u8[:], s: const Stun&) 
         var secret: u8[>..] = [];
         format(secret, r.username, ":", r.realm, ":", r.password);
         r.key = crypto::md5(secret);
+        crypto::wipe(secret[..]);
         r.known = true;
     }
     r.nonce = nonce;
@@ -189,6 +201,7 @@ fn take_answer(r: Relay&, now: i64, data: const u8[:], s: const Stun&) {
 }
 
 fn take_channel(r: Relay&, x: Remote&, now: i64, data: const u8[:], s: const Stun&) {
+    r.due = min(r.due, now);
     if s.kind == (BIND_CHANNEL | ERROR) {
         if wants_again(r, x.ask, now, data, s) { return; }
         if s.error == 437 { relay_failed(r, "the relay has forgotten us"); return; }
@@ -209,15 +222,22 @@ fn take_channel(r: Relay&, x: Remote&, now: i64, data: const u8[:], s: const Stu
 fn relay_wrap(r: Relay&, now: i64, to: Address&, packet: u8[>..]&) -> bool {
     if !to.relayed { return true; }
     if r.state != RelayState.Ready { return false; }
-    var i: i64 = 0;
-    while i < r.remotes.len && !same_address(r.remotes[i].address, to) { i += 1; }
-    if i == r.remotes.len {
-        i = place_remote(r, now);
-        if i < 0 { return false; }
-        r.remotes[i] = Remote { address: to, .. };
+    let guess: i64 = to.port & 63;
+    var i = r.recent[guess];
+    if i >= r.remotes.len || !same_address(r.remotes[i].address, to) {
+        i = 0;
+        while i < r.remotes.len && !same_address(r.remotes[i].address, to) { i += 1; }
+        if i == r.remotes.len {
+            i = place_remote(r, now);
+            if i < 0 { r.problem = "no channel is free for more addresses"; return false; }
+            r.problem.clear();
+            r.remotes[i] = Remote { address: to, .. };
+        }
+        r.recent[guess] = i;
     }
     let x .= r.remotes[i];
     x.used_at = now;
+    if !x.ask.waiting { r.due = min(r.due, x.ask_at); }
     let size = packet.len;
     if now - x.bound_at < 2 * RENEW {
         packet.resize(size + 4, 0);
@@ -266,12 +286,18 @@ fn relay_next(r: Relay&, now: i64, to: Address&, out: u8[>..]&) -> bool {
         write_ask(r, r.ask, now, r.kind, -1, out);
         return true;
     }
-    if r.state != RelayState.Ready { return false; }
+    if r.state != RelayState.Ready || now < r.due { return false; }
+    r.due = NEVER;
     for &x, i in r.remotes {
         if wants_channel(x) && now >= x.ask_at { x.ask.renewed = 0; start_ask(r, x.ask, now); }
-        if !x.ask.waiting || now < x.ask.at { continue; }
+        if !x.ask.waiting {
+            if wants_channel(x) { r.due = min(r.due, x.ask_at); }
+            continue;
+        }
+        if now < x.ask.at { r.due = min(r.due, x.ask.at); continue; }
         if x.ask.tries == 7 { relay_failed(r, "the relay does not answer"); return false; }
         write_ask(r, x.ask, now, BIND_CHANNEL, i, out);
+        r.due = now;            // the others have not been looked at
         return true;
     }
     return false;
@@ -298,15 +324,9 @@ fn write_ask(r: Relay&, a: Ask&, now: i64, kind: i64, channel: i64, out: u8[>..]
 
 // When to call `relay_next` again if nothing arrives.
 fn relay_wake(r: const Relay&) -> i64 {
-    var at: i64 = 0x7fffffffffffffff;
-    if r.state == RelayState.Off || r.state == RelayState.Failed { return at; }
-    at = if r.ask.waiting { r.ask.at } else { r.renew_at };
-    if r.state != RelayState.Ready { return at; }
-    for x in r.remotes {
-        if x.ask.waiting { at = min(at, x.ask.at); }
-        else if wants_channel(x) { at = min(at, x.ask_at); }
-    }
-    return at;
+    if r.state == RelayState.Off || r.state == RelayState.Failed { return NEVER; }
+    let at = if r.ask.waiting { r.ask.at } else { r.renew_at };
+    return if r.state == RelayState.Ready { min(at, r.due) } else { at };
 }
 
 // Gives up the address. True if a last datagram has to go to the server, which
@@ -319,6 +339,7 @@ fn close_relay(r: Relay&, now: i64, to: Address&, out: u8[>..]&) -> bool {
         write_ask(r, r.ask, now, REFRESH, -1, out);
         to = r.server;
     }
+    forget_secrets(r);
     r.state = RelayState.Off;
     return open;
 }

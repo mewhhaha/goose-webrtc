@@ -46,11 +46,11 @@ fi
 
 # goose-crypto, which the library needs, and what the examples and the tests
 # use. Set CRYPTO, H264, PIPEWIRE or GOOSE_HOST to try another checkout.
-crypto_commit=0f2cd7e778eef7ba3eaf3cee296728a6657893be
+crypto_commit=e6fcf77c6c6e9380b001cd9956df5b287ad38b58
 pipewire_commit=381f0fb2789d63dc553f6698d829195953892043
 h264_commit=62ec802fdcef12dcaf8ee6d821a4c6da3230056a
 if [[ -z "${CRYPTO:-}" ]]; then
-    unpack "https://codeload.github.com/mewhhaha/goose-crypto/tar.gz/$crypto_commit" 780c9cfd77c2e15423b5062f7e708449c807702222d51ac10aceca30b6e58293
+    unpack "https://codeload.github.com/mewhhaha/goose-crypto/tar.gz/$crypto_commit" a90be727e018e0f9c6be3bcf855132259dd70d7b22985f66188e1f9cf45b52c4
     CRYPTO="$unpacked/goose-crypto-$crypto_commit"
 fi
 if [[ -z "${H264:-}" ]]; then

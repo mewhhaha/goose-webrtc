@@ -8,6 +8,7 @@ import crypto.aes_gcm;
 import crypto.hmac;
 import crypto.sha1;
 import crypto.support;
+import crypto.wipe;
 
 // The names that DTLS gives the two protection profiles.
 const PROFILE_CM: i64 = 1;      // SRTP_AES128_CM_SHA1_80
@@ -19,7 +20,7 @@ fn srtp_salt_size(profile: i64) -> i64 { if profile == PROFILE_GCM { 12 } else {
 struct SrtpKeys {
     profile: i64 = 0,
     salt: u8[14] = [0; 14],
-    cipher: crypto::AesGcm = crypto::AesGcm { aes: crypto::Aes {}, h0: 0, h1: 0 },
+    cipher: crypto::AesGcm = crypto::AesGcm {},
     mac: crypto::Hmac<crypto::Sha1> = crypto::Hmac<crypto::Sha1> { inner: crypto::Sha1 {}, outer: crypto::Sha1 {} },
 }
 
@@ -34,20 +35,29 @@ fn derive(master: const crypto::Aes&, salt: const u8[:], label: u8, out: u8[:]) 
 fn srtp_keyed(profile: i64, key: const u8[:], salt: const u8[:], control: bool) -> SrtpKeys {
     assert(key.len == 16 && salt.len == srtp_salt_size(profile));
     let label: u8 = if control { 3 } else { 0 };
-    let master = crypto::aes_keyed(key);
+    var master = crypto::Aes {};
+    crypto::aes_set_key(master, key);
     var k = SrtpKeys { profile: profile, .. };
     var session: u8[16] = [0; 16];
     derive(master, salt, label, session);
     derive(master, salt, label + 2, k.salt[..salt.len]);
     if profile == PROFILE_GCM {
-        k.cipher = crypto::aes_gcm_keyed(session);
+        crypto::aes_gcm_set_key(k.cipher, session);
     } else {
-        k.cipher.aes = crypto::aes_keyed(session);
+        crypto::aes_set_key(k.cipher.aes, session);
         var tag_key: u8[20] = [0; 20];
         derive(master, salt, label + 1, tag_key);
-        k.mac = crypto::hmac_keyed(crypto::Sha1 {}, tag_key);
+        crypto::hmac_set_key(k.mac, crypto::Sha1 {}, tag_key);
+        crypto::wipe(tag_key);
     }
+    crypto::wipe(session);
+    crypto::wipe_state(master);
     return k;
+}
+
+fn forget_keys(k: SrtpKeys&) {
+    crypto::wipe_state(k.cipher);
+    crypto::wipe_state(k.mac);
 }
 
 // The start of the keystream for a source and a 48-bit packet index.
