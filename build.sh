@@ -31,23 +31,23 @@ unpack() {
 if [[ -n "${GOOSEW:-}" ]]; then
     goosew_bin="$GOOSEW"
 else
-    pkg=goose-to-wasm-v2026.6-20-linux-x64
-    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-20/$pkg.tar.gz" \
-        c354a565381baf6db98931e118c3edc817a9a3ba312c9a41d1fac07ed6f736c7
+    pkg=goose-to-wasm-v2026.6-23-linux-x64
+    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-23/$pkg.tar.gz" \
+        53a0b3e3e104bd6852d681755c4246b6ef960a91c3e1cae66d7a8abcff6bf557
     goosew_bin="$unpacked/$pkg/bin/goosew"
 fi
 if [[ -n "${WTIME_AOT:-}" ]]; then
     wtime_bin="$WTIME_AOT"
 else
-    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.43/wtime-aot-v0.18.43-x86_64-unknown-linux-gnu.tar.gz" \
-        f88f5f37256f60d567390ee7fde8b9b6e710b340927339b79a3afbccb4742983
+    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.44/wtime-aot-v0.18.44-x86_64-unknown-linux-gnu.tar.gz" \
+        0bb590e89e2fab0bd555bb57979437295bf377031919eaa9587de7ce876e5cbb
     wtime_bin="$unpacked/wtime-aot"
 fi
 
 # goose-crypto, which the library needs, and what the examples and the tests
 # use. Set CRYPTO, H264, PIPEWIRE or GOOSE_HOST to try another checkout.
 crypto_commit=5f723fa5523730dd219c5d6da329c6effd03e5f1
-pipewire_commit=06d8a725c7d2d3571d8298f5ce3486554172ba90
+pipewire_commit=381f0fb2789d63dc553f6698d829195953892043
 h264_commit=62ec802fdcef12dcaf8ee6d821a4c6da3230056a
 if [[ -z "${CRYPTO:-}" ]]; then
     unpack "https://codeload.github.com/mewhhaha/goose-crypto/tar.gz/$crypto_commit" e4e4911c5ca9f4a26dd95941826f8ae6ad9e8040620154cacf076ec78d521925
@@ -58,29 +58,12 @@ if [[ -z "${H264:-}" ]]; then
     H264="$unpacked/goose-h264-$h264_commit"
 fi
 if [[ -z "${PIPEWIRE:-}" ]]; then
-    unpack "https://codeload.github.com/mewhhaha/goose-pipewire/tar.gz/$pipewire_commit" a99eae7bbc9d744209fddc1da7b8fea5fd2c71ee61d6314b559e9884febb9ca9
+    unpack "https://codeload.github.com/mewhhaha/goose-pipewire/tar.gz/$pipewire_commit" 8426b50391f0f907eda8a458fcf3932504555807a96615cffc439f2591ad5e25
     PIPEWIRE="$unpacked/goose-pipewire-$pipewire_commit"
 fi
 
-# Four files of a repository whose archive is over a gigabyte.
-if [[ -z "${GOOSE_HOST:-}" ]]; then
-    commit=fafa966294445cb962799fc7e6c05132533e3744
-    GOOSE_HOST="build/tools/host-$commit"
-    if [[ ! -d "$GOOSE_HOST" ]]; then
-        stage=$(mktemp -d build/tools/stage.XXXXXXXX)
-        mkdir "$stage/x64"
-        for file in x64.goose calls.goose linux.goose x64/numbers.goose; do
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/mewhhaha/goose-to-wasm/$commit/host/linux/$file" -o "$stage/$file"
-        done
-        (cd "$stage" && sha256sum --check --status) <<'SUMS'
-e3097fd64c3338ee3e173f7ae4491b3b2be6789a090897a6cd1ee1e9cfecf926  x64.goose
-3f31a1f060fff490d7af48930bd36d944f0fe22f2615e17b15716748ae6b4f3d  calls.goose
-9dcc6e95b5156d0a08cc6cdb70285e09a2eb954e454c966a955322b9d1b24b66  linux.goose
-b6c7dd16a8b95300bf3686dc0621747f0672acfe49cedf1e20cb479a51726fd8  x64/numbers.goose
-SUMS
-        mv "$stage" "$GOOSE_HOST"
-    fi
-fi
+# The release of goosew has the Linux host beside its bin directory.
+GOOSE_HOST=${GOOSE_HOST:-$(dirname "$goosew_bin")/../host/linux}
 
 # goosew looks for imports next to the main file, so put them all there.
 stage=build/stage
