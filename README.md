@@ -126,6 +126,7 @@ you trust: whoever can change it can watch.
 - No receiving of video or sound, and no offers of our own.
 - No TURN. Two strict firewalls or NATs in between can prevent a connection.
 - No Opus encoder.
+- Nobody has tried a viewer over IPv6 yet.
 - Lost packets are repeated only if the browser offers a stream for it (RTX), as
   Chromium does. Otherwise a loss costs a key picture.
 - Only DTLS 1.2 with ECDSA certificates, which browsers make by default.
