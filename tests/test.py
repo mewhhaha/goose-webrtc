@@ -981,6 +981,20 @@ def test_relay_refusals(peer):
         call.now += 50_000
         call.peer.poll(call.now)
     assert "forgotten" in peer.info()["refusal"], peer.info()
+    # Viewers with many addresses must not lock out the ones after them.
+    turn = Turn(peer)
+    now = 1_000_000
+    turn.allocate(now)
+    for viewer in range(30):
+        peer.open(relay_only=True)
+        peer.add_relay()
+        peer.accept(OFFER % (PASSWORD, ":".join(["AB"] * 32)), now)
+        for i in range(40):
+            peer.call("c", b"candidate:1 1 udp 2113937151 10.0.%d.%d 5000 typ host" % (viewer, i), now)
+        for _ in range(40):
+            now += 50_000
+            turn.poll(now)
+        assert (f"10.0.{viewer}.38", 5000) in [who for who, _ in turn.channels.values()], viewer
     # A server that is not there, first and later.
     peer.open_relay(SERVER, "ann", "pa:ss", now)
     start, count = now, 0

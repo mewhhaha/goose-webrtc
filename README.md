@@ -144,6 +144,9 @@ while webrtc::relay_next(relay, now, to, packet) { webrtc::udp_send(socket, to, 
 - With `relay_only`, a peer names no address but the relay's and exchanges
   nothing with the browser directly. Without it, call `add_address` too. The
   relay is then only used where no direct way works.
+- One relay takes 4096 addresses of viewers, and each stays taken for 16 minutes
+  after its last use. A viewer can bring up to 40. If none is free, new viewers
+  cannot connect and `relay.problem` says so.
 - What `close` hands you goes through `relay_wrap` as well. `close_relay` gives
   the address back when the program ends.
 - The relay renews itself. If `relay.state` becomes `Failed`, `relay.problem`
@@ -195,7 +198,8 @@ In the last case 1.4 Mb/s got through and the connection's queue stayed
 below 40 ms. The delay is the time that one such picture takes at that rate. These
 are single runs of [tests/browser.py](tests/browser.py).
 
-Packing and encrypting takes about 21 to 23 µs a packet, or 2 ms for 100 KB
+Packing and encrypting takes about 24 to 30 µs a packet, or 2.1 to 2.7 ms for
+100 KB, of which 4 to 9 µs go into erasing keys from memory
 ([tests/bench.goose](tests/bench.goose)).
 
 ## Tests

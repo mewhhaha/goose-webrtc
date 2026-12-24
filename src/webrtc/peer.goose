@@ -11,6 +11,7 @@ import std;
 import os;
 import binary;
 import crypto.support;
+import crypto.wipe;
 import webrtc.address;
 import webrtc.certificate;
 import webrtc.dtls;
@@ -118,6 +119,12 @@ fn close_with(p: Peer&, why: const u8[:]) {
     if p.state == State.Closed { return; }
     p.state = State.Closed;
     p.problem = why[..min(why.len, 120)];
+    forget_keys(p.rtp);
+    forget_keys(p.rtcp);
+    forget_keys(p.browser_rtcp);
+    crypto::wipe_state(p.dtls.out_cipher);
+    crypto::wipe_state(p.dtls.in_cipher);
+    crypto::wipe(p.dtls.master);
 }
 
 const LETTERS: const u8[:] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

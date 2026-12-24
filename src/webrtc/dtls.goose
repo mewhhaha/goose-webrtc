@@ -70,8 +70,8 @@ struct Dtls {
     peer_share: u8[..65] = [],
     asked: bool = false,        // for our certificate
     master: u8[48] = [0; 48],
-    out_cipher: crypto::AesGcm = crypto::AesGcm { aes: crypto::Aes {}, h0: 0, h1: 0 },
-    in_cipher: crypto::AesGcm = crypto::AesGcm { aes: crypto::Aes {}, h0: 0, h1: 0 },
+    out_cipher: crypto::AesGcm = crypto::AesGcm {},
+    in_cipher: crypto::AesGcm = crypto::AesGcm {},
     out_salt: u8[4] = [0; 4],
     in_salt: u8[4] = [0; 4],
     ready: bool = false,        // to read encrypted records
@@ -459,8 +459,8 @@ fn answer(d: Dtls&, id: const Identity&) -> bool {
     for i in 32 { seed[i] = d.server_random[i]; seed[32 + i] = d.client_random[i]; }
     var keys: u8[40] = [0; 40];
     crypto::tls12_prf(crypto::Sha256 {}, d.master, "key expansion", seed, keys);
-    d.out_cipher = crypto::aes_gcm_keyed(keys[..16]);
-    d.in_cipher = crypto::aes_gcm_keyed(keys[16..32]);
+    crypto::aes_gcm_set_key(d.out_cipher, keys[..16]);
+    crypto::aes_gcm_set_key(d.in_cipher, keys[16..32]);
     for i in 4 { d.out_salt[i] = keys[32 + i]; d.in_salt[i] = keys[36 + i]; }
     d.ready = true;
 
