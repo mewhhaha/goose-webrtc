@@ -1,4 +1,5 @@
-// STUN messages (RFC 8489) with the attributes that ICE adds (RFC 8445).
+// STUN messages (RFC 8489) with the attributes that ICE (RFC 8445) and TURN
+// (RFC 8656) add.
 namespace webrtc;
 
 import std;
@@ -26,6 +27,18 @@ struct Stun {
     mapped: Address = Address {},
     has_mapped: bool = false,
     error: i64 = 0,
+    // For relays. Places are where the value starts, or 0.
+    realm: i64 = 0,
+    realm_len: i64 = 0,
+    nonce: i64 = 0,
+    nonce_len: i64 = 0,
+    content: i64 = 0,           // a datagram that the relay passes on
+    content_len: i64 = 0,
+    lifetime: i64 = 0,          // seconds
+    peer: Address = Address {}, // whom the datagram is from
+    has_peer: bool = false,
+    relayed: Address = Address {},
+    has_relayed: bool = false,
 }
 
 // Whether a datagram is STUN, as opposed to DTLS or SRTP on the same port.
@@ -64,19 +77,40 @@ fn parse_stun(data: const u8[:]) -> Stun, bool {
                 s.controlled = true;
             } else if kind == 0x0009 && size >= 4 {
                 s.error = (data[from + 2] & 7) as i64 * 100 + data[from + 3];
-            } else if kind == 0x0020 && (size == 8 || size == 20) {
-                let long = data[from + 1] == 2;
-                if long != (size == 20) { return s, false; }
-                s.mapped = ipv4(0, 0, 0, 0, binary::u16be(data, from + 2) ^ 0x2112);
-                // The mask is the cookie and then the identifier.
-                if long { for i in 16 { s.mapped.ip[i] = data[from + 4 + i] ^ data[4 + i]; } }
-                else { for i in 4 { s.mapped.ip[12 + i] = data[from + 4 + i] ^ data[4 + i]; } }
-                s.has_mapped = true;
+            } else if kind == 0x0020 || kind == 0x0012 || kind == 0x0016 {
+                let a, fine = read_stun_address(data, from, size);
+                if !fine { return s, false; }
+                if kind == 0x0020 { s.mapped = a; s.has_mapped = true; }
+                else if kind == 0x0012 { s.peer = a; s.has_peer = true; }
+                else { s.relayed = a; s.has_relayed = true; }
+            } else if kind == 0x0013 {
+                s.content = from;
+                s.content_len = size;
+            } else if kind == 0x0014 {
+                s.realm = from;
+                s.realm_len = size;
+            } else if kind == 0x0015 {
+                s.nonce = from;
+                s.nonce_len = size;
+            } else if kind == 0x000d && size == 4 {
+                s.lifetime = binary::u32be(data, from);
             }
         }
         at = from + ((size + 3) & ~3);
     }
     return s, true;
+}
+
+fn read_stun_address(data: const u8[:], from: i64, size: i64) -> Address, bool {
+    var a = ipv4(0, 0, 0, 0, 0);
+    if size != 8 && size != 20 { return a, false; }
+    let long = data[from + 1] == 2;
+    if long != (size == 20) { return a, false; }
+    a.port = binary::u16be(data, from + 2) ^ 0x2112;
+    // The mask is the cookie and then the identifier.
+    if long { for i in 16 { a.ip[i] = data[from + 4 + i] ^ data[4 + i]; } }
+    else { for i in 4 { a.ip[12 + i] = data[from + 4 + i] ^ data[4 + i]; } }
+    return a, true;
 }
 
 // Whether whoever wrote the message knows the password.
@@ -111,7 +145,7 @@ fn stun_attribute(out: u8[>..]&, kind: i64, value: const u8[:]) {
     while out.len % 4 != 0 { out.push(0); }
 }
 
-fn stun_address(out: u8[>..]&, a: const Address&) {
+fn stun_address(out: u8[>..]&, kind: i64, a: const Address&) {
     var value: u8[20] = [0; 20];
     let port = a.port ^ 0x2112;
     value[2] = (port >> 8) as! u8;
@@ -119,11 +153,11 @@ fn stun_address(out: u8[>..]&, a: const Address&) {
     if is_ipv4(a) {
         value[1] = 1;
         for i in 4 { value[4 + i] = a.ip[12 + i] ^ out[4 + i]; }
-        stun_attribute(out, 0x0020, value[..8]);
+        stun_attribute(out, kind, value[..8]);
     } else {
         value[1] = 2;
         for i in 16 { value[4 + i] = a.ip[i] ^ out[4 + i]; }
-        stun_attribute(out, 0x0020, value);
+        stun_attribute(out, kind, value);
     }
 }
 

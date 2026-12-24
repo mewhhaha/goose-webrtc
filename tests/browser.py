@@ -12,16 +12,17 @@ import struct
 import sys
 
 from link import Link
+import relay
 from peer import Peer, clock
 
 PAGE = r"""<!doctype html><meta charset=utf-8><video id=v autoplay playsinline muted></video><script>
 const name = location.pathname.slice(1);
 const post = (path, body) => fetch(path + name, {method: 'POST', body});
 const canvas = new OffscreenCanvas(24, 1), context = canvas.getContext('2d', {willReadFrequently: true});
-const delays = [];
+const delays = [], relayed = name.includes('relayed');
 let tone = null, presented = 0;
 (async () => {
-  const pc = window.pc = new RTCPeerConnection();
+  const pc = window.pc = new RTCPeerConnection(CONFIG);
   const video = document.getElementById('v'), stream = new MediaStream();
   video.srcObject = stream;
   pc.ontrack = e => {
@@ -81,12 +82,18 @@ let tone = null, presented = 0;
     };
   }
   await pc.setLocalDescription();
+  if (relayed)
+    while (pc.iceGatheringState != 'complete') await new Promise(r => setTimeout(r, 10));
   const answer = await post('/offer/', pc.localDescription.sdp);
   await pc.setRemoteDescription({type: 'answer', sdp: await answer.text()});
   while (true) {
     await new Promise(r => setTimeout(r, 250));
     const out = {state: pc.connectionState, secure: pc.getReceivers()[0].transport?.state, delays: delays.splice(0), tone: tone && tone(), width: video.videoWidth, presented, talk};
     (await pc.getStats()).forEach(r => { if (r.type == 'inbound-rtp') out[r.kind] = r; });
+    if (relayed) {
+      const pair = pc.getReceivers()[0].transport?.iceTransport.getSelectedCandidatePair();
+      out.route = pair && pair.local.type + ' to ' + pair.remote.type;
+    }
     const reply = await post('/report/', JSON.stringify(out));
     if (await reply.text() == 'close') { pc.close(); return; }
   }
@@ -117,6 +124,8 @@ class Case:
     fps = 30
     opus = False
     channels = False
+    relay_only = False
+    config = {}
     bitrate = 2_500_000
     most = 20_000_000
 
@@ -126,7 +135,7 @@ class Case:
     async def answer(self, offer):
         self.peer = Peer()
         self.link = await Link(self.peer, **self.link).open()
-        self.peer.open(self.bitrate, self.opus, self.most, self.channels)
+        self.peer.open(self.bitrate, self.opus, self.most, self.channels, self.relay_only)
         await self.prepare()
         ok, text = self.peer.accept(offer)
         assert ok, text
@@ -398,7 +407,68 @@ class Public(Case):
         server.close()
 
 
-CASES = {c.__name__.lower(): c for c in (Clean, FullHd, Lossy, Opus, Narrow, Endless, Slides, Silent, Public, Channel, Leaves, Farewell)}
+class Relayed(Clean):
+    """Both sides may only use a TURN server."""
+    seconds = 6.0
+    relay_only = True
+    policy = "relay"
+    relayed = True
+    routes = "relay to relay",
+    options = ()
+
+    def __init__(self):
+        super().__init__()
+        self.relay = relay.Relay(*self.options)
+        address = "%s:%d" % self.relay.address
+        self.config = {"iceTransportPolicy": self.policy,
+                       "iceServers": [{"urls": "turn:" + address, "username": relay.NAME, "credential": relay.PASSWORD}]}
+
+    async def prepare(self):
+        # Does nothing if only the relay may be used.
+        self.peer.add_address(self.link.address)
+        self.peer.open_relay(self.relay.address, relay.NAME, relay.PASSWORD)
+        while self.peer.info()["relay"] == 1:
+            self.link.flush()
+            await asyncio.sleep(0.01)
+        assert self.peer.info()["relay"] == 2, self.peer.info()
+        self.peer.add_relay()
+
+    def check(self):
+        super().check()
+        assert self.late()[-1]["route"] in self.routes, self.late()[-1]["route"]
+        assert self.infos[-1][1]["relayed"] == self.relayed
+
+    def stop(self):
+        super().stop()
+        self.relay.stop()
+
+
+class RelayedLossy(Relayed, Lossy):
+    """The same with loss, and with a nonce that the server soon changes."""
+    options = "--stale-nonce=3",
+    check = Lossy.check
+
+
+class RelayedChannel(Relayed, Channel):
+    """What a viewer needs to use the computer: mouse and keyboard by the relay."""
+    seconds = Channel.seconds
+    check = Channel.check
+
+
+class HalfRelayed(Relayed):
+    """The page may use any address, but only finds ours at the relay."""
+    policy = "all"
+    routes = "host to relay", "srflx to relay", "prflx to relay"
+
+
+class Unrelayed(HalfRelayed):
+    """With a relay at hand, both sides find the direct way."""
+    relay_only = False
+    relayed = False
+    routes = tuple(a + " to " + b for a in ("host", "srflx", "prflx") for b in ("host", "srflx", "prflx"))
+
+
+CASES = {c.__name__.lower(): c for c in (Clean, FullHd, Lossy, Opus, Narrow, Endless, Slides, Silent, Public, Relayed, RelayedLossy, RelayedChannel, HalfRelayed, Unrelayed, Channel, Leaves, Farewell)}
 
 
 async def group(names):
@@ -421,7 +491,7 @@ async def group(names):
                     case.reports.append((loop.time() - case.started, report))
                 out = b"close" if getattr(case, "leave", False) else b""
             elif path[0] in cases:
-                out = PAGE.encode()
+                out = PAGE.replace("CONFIG", json.dumps(cases[path[0]].config)).encode()
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(out) + out)
             await writer.drain()
         finally:

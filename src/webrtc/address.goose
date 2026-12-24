@@ -1,12 +1,12 @@
 // Network addresses. IPv4 is kept as ::ffff:a.b.c.d, as a dual-stack socket
-// reports it.
+// reports it. A relayed address is only reached through a TURN server.
 namespace webrtc;
 
 import std;
 
-struct Address { ip: u8[16] = [0; 16], port: u16 = 0 }
+struct Address { ip: u8[16] = [0; 16], port: u16 = 0, relayed: bool = false }
 
-fn same_address(a: const Address&, b: const Address&) -> bool { a.port == b.port && a.ip == b.ip }
+fn same_address(a: const Address&, b: const Address&) -> bool { a.port == b.port && a.relayed == b.relayed && a.ip == b.ip }
 
 fn is_ipv4(a: const Address&) -> bool {
     for i in 10 { if a.ip[i] != 0 { return false; } }
@@ -14,7 +14,7 @@ fn is_ipv4(a: const Address&) -> bool {
 }
 
 fn ipv4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Address {
-    return Address { ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, a, b, c, d], port: port };
+    return Address { ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, a, b, c, d], port: port, .. };
 }
 
 fn read_ipv4(text: const u8[:], out: u8[:]) -> bool {

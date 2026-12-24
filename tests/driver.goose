@@ -57,6 +57,7 @@ fn draw_noise(pixels: u8[>..]&, width: i64, height: i64, seed: i64, coarse: i64)
 fn main() {
     var identity = webrtc::Identity {};
     assert(webrtc::make_identity(identity));
+    var relay = webrtc::Relay {};
     var p = webrtc::Peer {};
     var encoder = h264::Encoder {};
     var started = false;
@@ -77,13 +78,24 @@ fn main() {
         let op, _a = binary::read_u8(r);
         let now, _b = binary::read_i64le(r);
         if op == 'o' {
-            // The bitrate to start with, the highest, and bits for Opus and data channels.
+            // The bitrate to start with, the highest, and bits for Opus, data channels and relay_only.
             let bitrate, _c = binary::read_i64le(r);
             let most, _e = binary::read_i64le(r);
             let opus, _d = binary::read_u8(r);
-            assert(webrtc::open(p, identity, webrtc::Settings { bitrate: bitrate, max_bitrate: most, opus: opus & 1 != 0, channels: opus & 2 != 0, timeout_ms: 5000, .. }));
+            assert(webrtc::open(p, identity, webrtc::Settings { bitrate: bitrate, max_bitrate: most, opus: opus & 1 != 0, channels: opus & 2 != 0, relay_only: opus & 4 != 0, timeout_ms: 5000, .. }));
         } else if op == 'l' { webrtc::add_address(p, read_address(r)); }
         else if op == 'd' { webrtc::discover(p, now, read_address(r)); }
+        else if op == 'y' {
+            // A TURN server: the size of the name, then the name and the password.
+            let server = read_address(r);
+            let count, _c = binary::read_u8(r);
+            let name, _d = binary::read_bytes(r, count);
+            webrtc::open_relay(relay, now, server, name, command[r.pos..]);
+        } else if op == 'w' { webrtc::add_relay(p, relay); }
+        else if op == 'z' {
+            var to = webrtc::Address {};
+            if webrtc::close_relay(relay, now, to, packet) { write_packet(out, to, packet); }
+        }
         else if op == 'a' {
             let ok = webrtc::accept(p, now, command[r.pos..], packet);
             if !ok { packet.clear(); packet.append(p.problem); }
@@ -92,9 +104,10 @@ fn main() {
             packet.clear();
         } else if op == 'c' { out.push(if webrtc::add_candidate(p, now, command[r.pos..]) { 1 } else { 0 }); }
         else if op == 'r' {
-            let from = read_address(r);
-            out.push(if webrtc::belongs(p, from, command[r.pos..]) { 1 } else { 0 });
-            webrtc::receive(p, now, from, command[r.pos..]);
+            var from = read_address(r);
+            let data = webrtc::relay_receive(relay, now, from, command[r.pos..]);
+            out.push(if webrtc::belongs(p, from, data) { 1 } else { 0 });
+            webrtc::receive(p, now, from, data);
         } else if op == 'f' {
             // One picture: size, how it changes and its time in the bars.
             let w, _c = binary::read_i64le(r);
@@ -143,18 +156,23 @@ fn main() {
             out.push(if webrtc::send_message(p, channel, text != 0, command[r.pos..]) { 1 } else { 0 });
         }
         else if op == 'x' {
-            webrtc::close(p) { to, data => write_packet(out, to, data); };
+            webrtc::close(p) { to, data => if webrtc::relay_wrap(relay, now, to, data) { write_packet(out, to, data); } };
         } else if op == 'n' {
             binary::write_i64le(out, 0);
             var to = webrtc::Address {};
-            while webrtc::next_packet(p, now, to, packet) { write_packet(out, to, packet); }
-            let wake = webrtc::next_wake(p);
+            while webrtc::next_packet(p, now, to, packet) {
+                if webrtc::relay_wrap(relay, now, to, packet) { write_packet(out, to, packet); }
+            }
+            while webrtc::relay_next(relay, now, to, packet) { write_packet(out, to, packet); }
+            let wake = min(webrtc::next_wake(p), webrtc::relay_wake(relay));
             for i in 8 { out[i] = (wake >> (8 * i)) as! u8; }
         } else if op == 'i' {
             format(out, "{\"state\":", (if p.state == webrtc::State.New { 0 } else if p.state == webrtc::State.Connecting { 1 }
                 else if p.state == webrtc::State.Connected { 2 } else { 3 }), ",\"problem\":\"", p.problem, "\",\"bitrate\":", p.bitrate,
                 ",\"waiting\":", p.speed.waiting, ",\"arriving\":", webrtc::arriving_rate(p.speed), ",\"queued\":", p.queue.waiting, ",\"repeated\":", p.repeated, ",\"packets\":", p.video.packets, ",\"trip\":", p.round_trip,
-                ",\"discovering\":", p.discovering, ",\"profile\":", p.dtls.profile, ",\"group\":", p.dtls.group, "}");
+                ",\"discovering\":", p.discovering, ",\"relay\":", (if relay.state == webrtc::RelayState.Off { 0 } else if relay.state == webrtc::RelayState.Asking { 1 }
+                else if relay.state == webrtc::RelayState.Ready { 2 } else { 3 }), ",\"refusal\":\"", relay.problem, "\",\"relayed\":", p.path >= 0 && p.paths[p.path].address.relayed,
+                ",\"profile\":", p.dtls.profile, ",\"group\":", p.dtls.group, "}");
         } else if op == 'u' {
             // SRTP by itself: profile, control or not, index, key and salt.
             let profile, _c = binary::read_u8(r);

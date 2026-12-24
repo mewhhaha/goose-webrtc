@@ -37,6 +37,11 @@ struct Media {
 const MAX_MEDIA: i64 = 8;
 const MAX_CANDIDATES: i64 = 16;
 
+// How ICE ranks the kinds of our addresses.
+const HOST: i64 = 126;
+const REFLEXIVE: i64 = 100;
+const RELAYED: i64 = 0;
+
 struct Candidate { address: Address = Address {}, priority: u32 = 0 }
 
 struct Offer {
@@ -363,9 +368,8 @@ fn write_answer(out: u8[>..]&, o: const Offer&, s: const AnswerSettings&, candid
                 format(out, "a=candidate:", i + 1, " 1 udp ", c.priority, " ");
                 write_ip(out, c.address);
                 format(out, " ", c.address.port, " typ ");
-                // Host addresses get type preference 126 below.
-                if (c.priority >> 24) == 126 { out.append("host\r\n"); }
-                else { out.append("srflx raddr 0.0.0.0 rport 0\r\n"); }
+                if (c.priority >> 24) == HOST { out.append("host\r\n"); }
+                else { format(out, if (c.priority >> 24) == RELAYED { "relay" } else { "srflx" }, " raddr 0.0.0.0 rport 0\r\n"); }
             }
             out.append("a=end-of-candidates\r\n");
             first = false;

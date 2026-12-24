@@ -4,7 +4,9 @@ import hmac
 import os
 import random
 import re
+import socket
 import struct
+import time
 import zlib
 
 import pylibsrtp
@@ -13,6 +15,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from OpenSSL import SSL, crypto
 
+import relay
 from peer import Peer
 
 CM, GCM = 1, 7
@@ -114,8 +117,10 @@ def test_srtp(peer):
 
 def stun(kind, transaction, attributes, password):
     body = b"".join(struct.pack(">HH", k, len(v)) + v + bytes(-len(v) % 4) for k, v in attributes)
-    head = struct.pack(">HHI", kind, len(body) + 24, 0x2112A442) + transaction
-    body += struct.pack(">HH", 8, 20) + hmac.digest(password.encode(), head + body, "sha1")
+    if password is not None:
+        key = password.encode() if isinstance(password, str) else password
+        head = struct.pack(">HHI", kind, len(body) + 24, 0x2112A442) + transaction
+        body += struct.pack(">HH", 8, 20) + hmac.digest(key, head + body, "sha1")
     head = struct.pack(">HHI", kind, len(body) + 8, 0x2112A442) + transaction
     return head + body + struct.pack(">HHI", 0x8028, 4, zlib.crc32(head + body) ^ 0x5354554E)
 
@@ -202,17 +207,20 @@ def split_records(datagram):
 class Call:
     """One connection attempt with a clock of its own."""
 
-    def __init__(self, peer, profile=CM, curve=b"X25519:P-256", mangle=None, change=lambda offer: offer, channels=False):
+    def __init__(self, peer, profile=CM, curve=b"X25519:P-256", mangle=None, change=lambda offer: offer, channels=False, relay_only=False):
         self.peer, self.now, self.mangle = peer, 1_000_000, mangle
         self.browser = Browser(profile, curve)
         self.media = []
-        peer.open(channels=channels)
-        peer.add_address(("10.0.0.1", 5000))
+        peer.open(channels=channels, relay_only=relay_only)
+        self.prepare()
         ok, self.answer = peer.accept(change(self.browser.offer()), self.now)
         assert ok, self.answer
         self.ufrag = re.search(r"a=ice-ufrag:(\S+)", self.answer)[1]
         self.password = re.search(r"a=ice-pwd:(\S+)", self.answer)[1]
         self.sent_flights = []
+
+    def prepare(self):
+        self.peer.add_address(("10.0.0.1", 5000))
 
     def request(self, extra=()):
         attributes = [(6, f"{self.ufrag}:abcd".encode()), (0x24, b"\x6e\0\0\xff"), (0x802A, bytes(8)), *extra]
@@ -683,35 +691,36 @@ def test_silence(peer):
     assert 4_000_000 < call.now - start < 8_000_000 and "gone" in peer.info()["problem"]
 
 
+def mutate(rng, data):
+    data = bytearray(data)
+    for _ in range(rng.choice([1, 1, 2, 8])):
+        what = rng.randrange(4)
+        if what == 0 and data:
+            data[rng.randrange(len(data))] = rng.choice([0, 1, 127, 128, 255, rng.randrange(256)])
+        elif what == 1:
+            del data[rng.randrange(len(data) + 1):]
+        elif what == 2 and data:
+            at = rng.randrange(len(data))
+            data[at:at] = data[at:at + rng.randrange(40)]
+        elif data:
+            at = rng.randrange(len(data))
+            del data[at:at + rng.randrange(20)]
+    return bytes(data)
+
+
 def test_hostile(peer):
     rng = random.Random(4)
 
-    def mutate(data):
-        data = bytearray(data)
-        for _ in range(rng.choice([1, 1, 2, 8])):
-            what = rng.randrange(4)
-            if what == 0 and data:
-                data[rng.randrange(len(data))] = rng.choice([0, 1, 127, 128, 255, rng.randrange(256)])
-            elif what == 1:
-                del data[rng.randrange(len(data) + 1):]
-            elif what == 2 and data:
-                at = rng.randrange(len(data))
-                data[at:at] = data[at:at + rng.randrange(40)]
-            elif data:
-                at = rng.randrange(len(data))
-                del data[at:at + rng.randrange(20)]
-        return bytes(data)
-
     for _ in range(3000):
         peer.open()
-        peer.accept(mutate((OFFER % (PASSWORD, ":".join(["AB"] * 32))).encode()))
+        peer.accept(mutate(rng, (OFFER % (PASSWORD, ":".join(["AB"] * 32))).encode()))
         peer.poll()
     # The server's half of the handshake, each time with something broken.
     for _ in range(150):
-        call = Call(peer, mangle=lambda replies: [mutate(r) if rng.random() < 0.7 else r for r in replies])
+        call = Call(peer, mangle=lambda replies: [mutate(rng, r) if rng.random() < 0.7 else r for r in replies])
         call.run(steps=8, step=300_000)
         for _ in range(20):
-            peer.receive(BROWSER, mutate(call.request()), call.now)
+            peer.receive(BROWSER, mutate(rng, call.request()), call.now)
     # An authentic browser that sends nonsense in its reports.
     call = Call(peer)
     call.run()
@@ -732,6 +741,356 @@ def test_hostile(peer):
                 call.take(data)
             assert 300_000 <= peer.info()["bitrate"] <= 20_000_000
     assert peer.info()["state"] == 2, peer.info()
+
+
+SERVER = "198.51.100.1", 3478
+RELAYED = "198.51.100.1", 50000
+
+
+def address_attribute(kind, address):
+    a, b = struct.unpack(">HH", bytes(map(int, address[0].split("."))))
+    return kind, struct.pack(">BBHHH", 0, 1, address[1] ^ 0x2112, a ^ 0x2112, b ^ 0xA442)
+
+
+def read_address(value):
+    port, a, b = struct.unpack(">HHH", value[2:8])
+    return ".".join(map(str, struct.pack(">HH", a ^ 0x2112, b ^ 0xA442))), port ^ 0x2112
+
+
+class Turn:
+    """A strict TURN server between the peer and a browser, on the test's own
+    clock. Has the peer's functions, so that a Call can use it instead."""
+
+    def __init__(self, peer, name="ann", password="pa:ss"):
+        self.peer, self.name = peer, name
+        self.key = hashlib.md5(f"{name}:realm:{password}".encode()).digest()
+        self.until = 0
+        self.permitted, self.channels, self.log = {}, {}, []
+        self.nonce_life = 500_000_000
+        self.refuse = None                          # error for allocations
+        self.only = False                           # nothing may go past it
+        self.held = False                           # an allocation of an earlier program
+
+    def __getattr__(self, name):
+        return getattr(self.peer, name)
+
+    def nonce(self, now):
+        return b"nonce %d" % (now // self.nonce_life)
+
+    def answer(self, data, now):
+        """What the server says to a request. None if it is something to pass on."""
+        kind, transaction, at, values = struct.unpack(">H", data[:2])[0], data[8:20], 20, {}
+        while at < len(data):
+            what, size = struct.unpack(">HH", data[at:at + 4])
+            if what == 8:
+                covered = data[:2] + struct.pack(">H", at + 4) + data[4:at]
+                values[8] = hmac.digest(self.key, covered, "sha1") == data[at + 4:at + 24]
+            values[what] = data[at + 4:at + 4 + size] if what != 8 else values[8]
+            at += 4 + (size + 3 & ~3)
+        if kind == 0x16:
+            who = read_address(values[0x12])
+            return (who, values[0x13]) if self.permitted.get(who[0], 0) > now else None
+
+        def error(code, *more):
+            self.log.append((now, kind, code))
+            return stun(kind | 0x110, transaction, [(9, bytes([0, 0, code // 100, code % 100]) + b"no"), *more], None)
+
+        def success(*attributes):
+            self.log.append((now, kind, 0))
+            return stun(kind | 0x100, transaction, attributes, self.key)
+
+        asks = (0x14, b"realm"), (0x15, self.nonce(now))
+        if 8 not in values or values[6] != self.name.encode() or not values[8]:
+            return error(401, *asks)
+        if values[0x15] != self.nonce(now):
+            return error(438, *asks)
+        if kind == 3:
+            assert values[0x19] == b"\x11\0\0\0"
+            if self.held or self.until > now:
+                return error(437)
+            if self.refuse:
+                return error(self.refuse)
+            self.until = now + 600_000_000
+            return success(address_attribute(0x16, RELAYED), address_attribute(0x20, ("203.0.113.5", 1234)), (0xD, struct.pack(">I", 600)))
+        if kind == 4:
+            life = struct.unpack(">I", values[0xD])[0] if 0xD in values else 600
+            if life == 0 and self.held:
+                self.held = False
+            elif self.until <= now:
+                return error(437)
+            self.until = now + life * 1_000_000
+            return success((0xD, struct.pack(">I", life)))
+        assert kind == 9, kind
+        if self.until <= now:
+            return error(437)
+        number, who = struct.unpack(">H", values[0xC][:2])[0], read_address(values[0x12])
+        assert 0x4000 <= number < 0x5000
+        for other, (address, until) in self.channels.items():
+            assert (other == number) == (address == who) or until + 300_000_000 < now, "a channel changed its address"
+        self.channels[number] = who, now + 600_000_000
+        self.permitted[who[0]] = now + 300_000_000
+        return success()
+
+    def poll(self, now):
+        """Hands on what the peer sends through the server."""
+        out = []
+        while True:
+            packets, wake = self.peer.poll(now)
+            again = False
+            for to, data in packets:
+                if to != SERVER:
+                    # A direct way, which leads nowhere here.
+                    assert not self.only, to
+                    continue
+                assert len(data) <= 1204
+                if data[0] >> 6 == 1:
+                    number, size = struct.unpack(">HH", data[:4])
+                    assert size == len(data) - 4
+                    who, until = self.channels[number]
+                    assert until > now and self.until > now and self.permitted[who[0]] > now, "sent into the void"
+                    out.append((who, data[4:]))
+                    continue
+                reply = self.answer(data, now)
+                if isinstance(reply, tuple):
+                    out.append(reply)
+                elif reply:
+                    self.peer.receive(SERVER, reply, now)
+                    again = True
+            if not again:
+                return out, wake
+
+    def wrapped(self, source, data, now):
+        for number, (who, until) in self.channels.items():
+            if who == source and until > now:
+                return struct.pack(">HH", number, len(data)) + data
+        return stun(0x17, os.urandom(12), [address_attribute(0x12, source), (0x13, data)], None)
+
+    def receive(self, source, data, now):
+        if self.until <= now or self.permitted.get(source[0], 0) <= now:
+            return False
+        return self.peer.receive(SERVER, self.wrapped(source, data, now), now)
+
+    def allocate(self, now, password="pa:ss"):
+        self.peer.open_relay(SERVER, self.name, password, now)
+        self.poll(now)
+        return self.peer.info()
+
+
+class RelayCall(Call):
+    """A call that only the relay carries."""
+
+    def __init__(self, peer, **more):
+        turn = Turn(peer)
+        info = turn.allocate(1_000_000)
+        assert info["relay"] == 2, info
+        turn.only = more.get("relay_only", False)
+        super().__init__(turn, **more)
+
+    def prepare(self):
+        self.peer.add_relay()
+
+    def run(self, *args, **more):
+        for _ in range(2):                          # opens the channel
+            self.now += 50_000
+            self.peer.poll(self.now)
+        return super().run(*args, **more)
+
+
+def test_relay(peer):
+    call = RelayCall(peer, relay_only=True)
+    lines = re.findall(r"a=candidate:\d+ 1 udp (\d+) (.*)", call.answer)
+    assert [l[1].strip() for l in lines] == ["198.51.100.1 50000 typ relay raddr 0.0.0.0 rport 0"], lines
+    info = call.run()
+    assert info["state"] == 2 and info["relayed"], info
+    # Nobody gets in past the relay.
+    assert not peer.receive(BROWSER, call.request(), call.now)
+    check_media(call.peer, call)
+
+    # The page moves to a port that nobody announced, as behind a strict router.
+    fresh = BROWSER[0], 41000
+    assert call.peer.receive(fresh, call.request(), call.now)
+    seen = [to for to, _ in call.peer.poll(call.now)[0]]
+    assert fresh in seen, seen
+
+    # Hours with the same relay: nothing may expire, and nothing be asked in a hurry.
+    turn, start = call.peer, call.now
+    turn.log.clear()
+    while call.now - start < 3 * 3600_000_000:
+        packets, wake = turn.poll(call.now)
+        for _, data in packets:
+            if data[0] < 128:
+                call.take(data)
+        assert wake > call.now
+        call.now = wake
+    assert peer.info()["state"] == 2 and peer.info()["relayed"], peer.info()
+    counts = {kind: sum(1 for _, k, e in turn.log if k == kind and e == 0) for kind in (3, 4, 9)}
+    assert counts[3] == 0 and 18 <= counts[4] <= 21 and 44 <= counts[9] <= 50, counts
+    assert sum(1 for _, _, e in turn.log if e) <= 24, turn.log
+
+    # Closing tells the browser and then gives the address back.
+    farewell = peer.close(call.now)
+    assert len(farewell) == 2 and all(to == SERVER and data[0] >> 6 == 1 for to, data in farewell)
+    [(to, data)] = peer.close_relay(call.now)
+    turn.answer(data, call.now)
+    assert to == SERVER and turn.until == call.now
+    assert peer.close_relay(call.now) == []
+
+
+def test_relay_beside(peer):
+    """With both ways open, the direct one is better."""
+    call = RelayCall(peer)
+    kinds = re.findall(r"a=candidate:.* (\S+) (\d+) typ (\S+)", call.answer)
+    assert kinds == [("203.0.113.5", "1234", "srflx"), (*map(str, RELAYED), "relay")], kinds
+    assert call.run()["relayed"]
+    direct = Call.request(call, [(0x25, b"")])
+    assert peer.receive(BROWSER, direct, call.now)
+    for _ in range(20):
+        call.now += 100_000
+        for to, data in peer.poll(call.now)[0]:
+            if to == BROWSER and data[0] == 0:
+                reply = stun(0x101, data[8:20], [address_attribute(0x20, ("10.0.0.1", 5000))], PASSWORD)
+                peer.receive(BROWSER, reply, call.now)
+    assert not peer.info()["relayed"] and peer.info()["state"] == 2, peer.info()
+
+
+def test_relay_refusals(peer):
+    now = 1_000_000
+    peer.open()
+    info = Turn(peer).allocate(now, "wrong")
+    assert info["relay"] == 3 and "password" in info["refusal"], info
+    for code, text in (486, "full"), (508, "full"), (442, "442"):
+        turn = Turn(peer)
+        turn.refuse = code
+        info = turn.allocate(now)
+        assert info["relay"] == 3 and text in info["refusal"], info
+    # An address that the last program on this port did not give back.
+    turn = Turn(peer)
+    turn.held = True
+    assert turn.allocate(now)["relay"] == 2 and not turn.held
+    # The server loses the address, for example since it was started again.
+    turn.until = 0
+    while peer.info()["relay"] == 2:
+        assert now < 700_000_000
+        wake = turn.poll(now)[1]
+        now = min(wake, now + 100_000_000)
+    assert "437" in peer.info()["refusal"]
+    # One that lost it is found out as soon as a viewer comes.
+    call = RelayCall(peer)
+    call.peer.until = 0
+    for _ in range(2):
+        call.now += 50_000
+        call.peer.poll(call.now)
+    assert "forgotten" in peer.info()["refusal"], peer.info()
+    # A server that is not there, first and later.
+    peer.open_relay(SERVER, "ann", "pa:ss", now)
+    start, count = now, 0
+    while peer.info()["relay"] == 1:
+        packets, wake = peer.poll(now)
+        count += len(packets)
+        now = min(wake, now + 1_000_000)
+    assert count == 7 and 10_000_000 < now - start < 40_000_000, (count, now - start)
+    assert "answer" in peer.info()["refusal"]
+    peer.open(relay_only=True)
+    peer.add_relay()
+    ok, why = peer.accept(OFFER % (PASSWORD, ":".join(["AB"] * 32)), now)
+    assert not ok and "no relay" in why
+
+    # Answers that the server did not sign, or that someone changed.
+    turn = Turn(peer)
+    peer.open_relay(SERVER, "ann", "pa:ss", now)
+    peer.receive(SERVER, turn.answer(peer.poll(now)[0][0][1], now), now)
+    [(_, request)], _ = peer.poll(now)
+    good = turn.answer(request, now)
+    unsigned = stun(0x103, request[8:20], [address_attribute(0x16, RELAYED), (0xD, struct.pack(">I", 600))], None)
+    forged = stun(0x103, request[8:20], [address_attribute(0x16, RELAYED), (0xD, struct.pack(">I", 600))], b"guess")
+    for bad in unsigned, forged:
+        peer.receive(SERVER, bad, now)
+        assert peer.info()["relay"] == 1
+    peer.receive(("198.51.100.1", 3479), good, now)
+    assert peer.info()["relay"] == 1
+    peer.receive(SERVER, good, now)
+    assert peer.info()["relay"] == 2
+
+
+def test_hostile_relay(peer):
+    """A server that sends nonsense, or asks for a new nonce for ever."""
+    rng = random.Random(5)
+    now = 1_000_000
+    for _ in range(1500):
+        turn = Turn(peer)
+        peer.open_relay(SERVER, "ann", "pa:ss", now)
+        for _ in range(6):
+            for _, data in peer.poll(now)[0]:
+                reply = turn.answer(data, now) if data[0] == 0 else None
+                if isinstance(reply, bytes):
+                    peer.receive(SERVER, mutate(rng, reply) if rng.random() < 0.5 else reply, now)
+            now += 300_000
+    call = RelayCall(peer)
+    call.run()
+    for _ in range(5000):
+        inner = mutate(rng, call.request())
+        peer.receive(SERVER, mutate(rng, call.peer.wrapped(rng.choice([BROWSER, ("192.0.2.9", 5)]), inner, call.now)), call.now)
+        peer.receive(SERVER, struct.pack(">HH", 0x4000 + rng.randrange(300), rng.randrange(50)) + rng.randbytes(rng.randrange(50)), call.now)
+        call.peer.poll(call.now)
+    assert call.peer.info()["state"] == 2
+    peer.open_relay(SERVER, "ann", "pa:ss", now)
+    asked = 0
+    while peer.info()["relay"] == 1:
+        packets, wake = peer.poll(now)
+        for _, data in packets:
+            asked += 1
+            asks = (9, b"\0\0\x04\x26"), (0x14, b"realm"), (0x15, os.urandom(8))
+            peer.receive(SERVER, stun(0x113, data[8:20], asks, None), now)
+        now += 1000
+        assert asked < 10
+    peer.close_relay(now)
+
+
+def test_real_relay(peer):
+    """The same against coturn."""
+    server = relay.Relay()
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.bind(("127.0.0.1", 0))
+    client.settimeout(0.05)
+    mismatches = []
+
+    def exchange(until):
+        for _ in range(100):
+            for to, data in peer.poll()[0]:
+                client.sendto(data, to)
+            if until():
+                return
+            try:
+                data, source = client.recvfrom(2000)
+                if data[:2] == b"\x01\x13" and b"\0\0\x04\x25" in data:
+                    mismatches.append(data)
+                peer.receive(source, data)
+            except TimeoutError:
+                pass
+        raise AssertionError(str(peer.info()) + server.log())
+
+    try:
+        peer.open()
+        peer.open_relay(server.address, relay.NAME, "wrong")
+        exchange(lambda: peer.info()["relay"] == 3)
+        assert "password" in peer.info()["refusal"]
+        # The second finds the address of the first still there.
+        for _ in range(2):
+            peer.open_relay(server.address, relay.NAME, relay.PASSWORD)
+            exchange(lambda: peer.info()["relay"] == 2)
+        for to, data in peer.close_relay():
+            client.sendto(data, to)
+        assert mismatches
+        time.sleep(3)                               # that coturn takes to forget it
+        mismatches.clear()
+        peer.open_relay(server.address, relay.NAME, relay.PASSWORD)
+        exchange(lambda: peer.info()["relay"] == 2)
+        assert not mismatches, "closing did not give the address back"
+        for to, data in peer.close_relay():
+            client.sendto(data, to)
+    finally:
+        client.close()
+        server.stop()
 
 
 def main():
