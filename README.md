@@ -6,7 +6,8 @@ show up as soon as they arrive, lost packets are repeated, and the bitrate
 follows what the connection can carry.
 
 Messages go both ways over data channels, so the viewer's mouse and keyboard
-can come back.
+can come back. Viewers that cannot reach your program directly connect through
+a relay (TURN), and you can let them connect only that way.
 
 This is a first version. It sends video and sound but receives none, and only
 talks to browsers that make the offer. Its cryptography comes from
@@ -99,6 +100,7 @@ while webrtc::next_packet(p, now, to, datagram) { webrtc::udp_send(socket, to, d
 - `belongs` finds the right peer when several share one socket.
 - `discover` asks a STUN server for the public address of the socket, for
   viewers outside the local network. Call it before `accept`.
+- `open_relay` and `add_relay` let viewers connect [through a relay](#through-a-relay).
 - `add_candidate` takes addresses that the browser finds after its offer.
 
 [src/webrtc/sys.goose](src/webrtc/sys.goose) has the sockets, and is the only
@@ -112,6 +114,48 @@ Such programs have one thread. PipeWire drops sound that nobody takes within
 20 ms, so [src/screen.goose](src/screen.goose) takes it between the rows of a
 picture that it encodes.
 
+### Through a relay
+
+A `Relay` holds an address at a TURN server, such as
+[coturn](https://github.com/coturn/coturn). It stands between the socket and
+the peers, and one serves all peers on that socket:
+
+```goose
+var relay = webrtc::Relay {};
+webrtc::open_relay(relay, now, server, username, password);
+// Exchange packets as below until relay.state is Ready. Then, for each viewer:
+
+webrtc::open(p, identity, webrtc::Settings { relay_only: true, .. });
+webrtc::add_relay(p, relay);
+if !webrtc::accept(p, now, offer, answer) { print(p.problem); }
+
+// For each datagram that arrived. This changes `from` if it came by the relay:
+let data = webrtc::relay_receive(relay, now, from, datagram);
+if data.len > 0 { webrtc::receive(p, now, from, data); }
+
+// And to send:
+while webrtc::next_packet(p, now, to, packet) {
+    if webrtc::relay_wrap(relay, now, to, packet) { webrtc::udp_send(socket, to, packet); }
+}
+while webrtc::relay_next(relay, now, to, packet) { webrtc::udp_send(socket, to, packet); }
+// Sleep no longer than webrtc::next_wake(p) and webrtc::relay_wake(relay).
+```
+
+- With `relay_only`, a peer names no address but the relay's and exchanges
+  nothing with the browser directly. Without it, call `add_address` too. The
+  relay is then only used where no direct way works.
+- What `close` hands you goes through `relay_wrap` as well. `close_relay` gives
+  the address back when the program ends.
+- The relay renews itself. If `relay.state` becomes `Failed`, `relay.problem`
+  says why, for example that a password with a time limit has run out. Open it
+  again for the next viewers. Those that used it have to connect again.
+- Give the page a TURN server too, in `iceServers`, and wait until
+  `iceGatheringState` is `complete` before you send its offer. A relay only lets
+  addresses through that the offer or `add_candidate` named. Set
+  `iceTransportPolicy: 'relay'` to keep the page from trying anything else.
+- The relay sees who talks to whom and how much. Video, sound and messages are
+  encrypted between your program and the browser.
+
 ### In the browser
 
 [src/live.html](src/live.html) has the whole page. The offer must ask to
@@ -124,7 +168,9 @@ you trust: whoever can change it can watch.
   of up to 16 KB. What we send on them always arrives, also where the page asked
   for messages to be dropped instead of repeated.
 - No receiving of video or sound, and no offers of our own.
-- No TURN. Two strict firewalls or NATs in between can prevent a connection.
+- Our side reaches the TURN server over UDP only, not over TCP or TLS. The
+  browser can use any of them. Tested with coturn 4.6 and Chromium, not yet with
+  other servers.
 - No Opus encoder.
 - Nobody has tried a viewer over IPv6 yet.
 - Lost packets are repeated only if the browser offers a stream for it (RTX), as
@@ -157,8 +203,8 @@ Packing and encrypting takes about 21 to 23 µs a packet, or 2 ms for 100 KB
 ```sh
 python3 -m venv .venv && .venv/bin/python -m pip install -r tests/requirements.txt
 ./build.sh
-.venv/bin/python tests/test.py       # vectors, libsrtp, OpenSSL and hostile input
-.venv/bin/python tests/browser.py    # needs Node with Playwright and its Chromium
+.venv/bin/python tests/test.py       # vectors, libsrtp, OpenSSL and hostile input, needs coturn
+.venv/bin/python tests/browser.py    # needs coturn, and Node with Playwright and its Chromium
 ./tests/build_source.sh              # needs PipeWire's headers
 .venv/bin/python tests/screen.py     # needs PipeWire, WirePlumber and python3-dbus too
 ```
@@ -166,8 +212,9 @@ python3 -m venv .venv && .venv/bin/python -m pip install -r tests/requirements.t
 Only the tests need a C compiler, for a source of pictures that uses PipeWire's
 own library. `test.py` connects to OpenSSL's DTLS, checks
 the packets with libsrtp, and sends thousands of broken offers, handshakes and
-reports. `browser.py` streams to Chromium over simulated connections and reads
-the delay from the picture. `screen.py` runs `build/screen` against
+reports. It also runs hours of a call through a strict stand-in for a TURN
+server. `browser.py` streams to Chromium over simulated connections, some
+through coturn, and reads the delay from the picture. `screen.py` runs `build/screen` against
 a private PipeWire server and watches it in Chromium. Set `SYSTEM_PYTHON` if
 `/usr/bin/python3` is not the one that has python3-dbus.
 

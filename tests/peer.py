@@ -43,14 +43,24 @@ class Peer:
         assert len(head) == 4, f"the driver died with {self.process.wait()}"
         return self.process.stdout.read(struct.unpack("<I", head)[0])
 
-    def open(self, bitrate=2_500_000, opus=False, most=20_000_000, channels=False):
-        self.call("o", struct.pack("<qqB", bitrate, most, opus + 2 * channels))
+    def open(self, bitrate=2_500_000, opus=False, most=20_000_000, channels=False, relay_only=False):
+        self.call("o", struct.pack("<qqB", bitrate, most, opus + 2 * channels + 4 * relay_only))
 
     def add_address(self, address):
         self.call("l", pack_address(address))
 
     def discover(self, server):
         self.call("d", pack_address(server))
+
+    def open_relay(self, server, name, password, now=None):
+        self.call("y", pack_address(server) + bytes([len(name)]) + name.encode() + password.encode(), now)
+
+    def add_relay(self):
+        """Offers the relay's address. info()["relay"] has to be 2."""
+        self.call("w")
+
+    def close_relay(self, now=None):
+        return self.packets(self.call("z", b"", now))
 
     def accept(self, offer, now=None):
         out = self.call("a", offer.encode() if isinstance(offer, str) else offer, now)
@@ -100,8 +110,8 @@ class Peer:
         raw = self.call("n", b"", now)
         return self.packets(raw[8:]), struct.unpack("<q", raw[:8])[0]
 
-    def close(self):
-        return self.packets(self.call("x"))
+    def close(self, now=None):
+        return self.packets(self.call("x", b"", now))
 
     def info(self):
         return json.loads(self.call("i"))

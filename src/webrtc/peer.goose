@@ -22,6 +22,7 @@ import webrtc.speed;
 import webrtc.srtp;
 import webrtc.stun;
 import webrtc.telephone;
+import webrtc.turn;
 
 enum State { New, Connecting, Connected, Closed }
 
@@ -32,13 +33,14 @@ struct Settings {
     level: i64 = 40,                // of the H.264 stream: 40 is 1080p30
     opus: bool = false,             // sound comes as Opus packets, not samples
     channels: bool = false,         // let the page open data channels
+    relay_only: bool = false,       // never contact the browser directly
     timeout_ms: i64 = 15000,        // silence after which the viewer is gone
 }
 
 // One way to reach the browser.
 struct Path {
     address: Address = Address {},
-    priority: u32 = 0,
+    rank: u64 = 0,                  // the higher, the better
     id: u8[12] = [0; 12],           // of our checks, whose last byte counts them
     sent_at: i64 = 0,
     next_at: i64 = 0,
@@ -62,8 +64,10 @@ struct Peer {
     remote_ufrag: u8[..256] = [],
     remote_password: u8[..256] = [],
     local: Candidate[..8] = [],
-    paths: Path[..24] = [],
+    paths: Path[..40] = [],
     path: i64 = -1,                 // the one in use
+    relayed: bool = false,          // the browser can reach us through a relay
+    relay_ipv4: bool = false,       // which reaches either these or IPv6
     replies: Reply[..8] = [],
     started_at: i64 = 0,
     // Looking up our public address.
@@ -162,7 +166,17 @@ fn open(p: Peer&, id: const Identity&, settings: Settings) -> bool {
 
 // Offers the browser an address of ours to connect to: one of this machine
 // with the port of the socket.
-fn add_address(p: Peer&, a: Address) { add_local(p, a, 126); }
+fn add_address(p: Peer&, a: Address) { if !p.set.relay_only { add_local(p, a, HOST); } }
+
+// Offers the browser the address at the relay, which has to be Ready.
+fn add_relay(p: Peer&, r: const Relay&) {
+    if r.state != RelayState.Ready || p.relayed { return; }
+    p.relayed = true;
+    p.relay_ipv4 = is_ipv4(r.address);
+    // The server has also told what `discover` would.
+    if !p.set.relay_only { add_local(p, r.mapped, REFLEXIVE); }
+    add_local(p, r.address, RELAYED);
+}
 
 fn add_local(p: Peer&, a: const Address&, kind: i64) {
     if p.local.len == p.local.cap { return; }
@@ -190,6 +204,7 @@ fn accept(p: Peer&, now: i64, offer_text: const u8[:], answer_out: u8[>..]&) -> 
     if o.ufrag.len < 4 || o.password.len < 22 { close_with(p, "the offer has no ICE credentials"); return false; }
     if !o.has_fingerprint { close_with(p, "the offer has no SHA-256 fingerprint"); return false; }
     if !o.passive { close_with(p, "the offer does not let us start the handshake"); return false; }
+    if p.set.relay_only && !p.relayed { close_with(p, "there is no relay"); return false; }
     if o.lite { close_with(p, "ICE lite offers are not supported"); return false; }
     var taken = false;
     for &m in o.media {
@@ -223,7 +238,7 @@ fn accept(p: Peer&, now: i64, offer_text: const u8[:], answer_out: u8[>..]&) -> 
     if !taken { close_with(p, "the offer has nothing to receive H.264 video or our sound with"); return false; }
     p.remote_ufrag = o.ufrag[..];
     p.remote_password = o.password[..];
-    for c in o.candidates { add_path(p, now, c.address, c.priority); }
+    for c in o.candidates { try_address(p, now, c); }
     let print_of = crypto::sha256(p.identity.certificate);
     let ours = AnswerSettings {
         ufrag: p.ufrag, password: p.password, fingerprint: print_of,
@@ -243,12 +258,24 @@ fn add_candidate(p: Peer&, now: i64, text: const u8[:]) -> bool {
     let line, ok = after(text, "candidate:");
     if !ok || p.state == State.New || p.state == State.Closed { return false; }
     let c, fine = parse_candidate(line);
-    return fine && add_path(p, now, c.address, c.priority) >= 0;
+    return fine && try_address(p, now, c);
+}
+
+// Tries an address of the browser directly, through the relay, or both.
+fn try_address(p: Peer&, now: i64, c: const Candidate&) -> bool {
+    var added = !p.set.relay_only && add_path(p, now, c.address, c.priority) >= 0;
+    if p.relayed && is_ipv4(c.address) == p.relay_ipv4 {
+        var a = c.address;
+        a.relayed = true;
+        if add_path(p, now, a, c.priority) >= 0 { added = true; }
+    }
+    return added;
 }
 
 fn add_path(p: Peer&, now: i64, a: const Address&, priority: u32) -> i64 {
     for &x, i in p.paths { if same_address(x.address, a) { return i; } }
-    var fresh = Path { address: a, priority: priority, next_at: now + p.paths.len * 20000, .. };
+    let ours: u64 = if a.relayed { 0xffffff } else { 0x7effffff };
+    var fresh = Path { address: a, rank: (min(ours, priority as u64) << 32) + max(ours, priority as u64), next_at: now + p.paths.len * 20000, .. };
     if p.paths.len == p.paths.cap || !random_bytes(fresh.id) { return -1; }
     fresh.id[11] = 0;
     p.paths.push(fresh);
@@ -257,7 +284,7 @@ fn add_path(p: Peer&, now: i64, a: const Address&, priority: u32) -> i64 {
 
 // Whether a datagram is for this peer, when several share a socket.
 fn belongs(p: const Peer&, from: const Address&, data: const u8[:]) -> bool {
-    if p.state == State.Closed { return false; }
+    if p.state == State.Closed || (p.set.relay_only && !from.relayed) { return false; }
     if is_stun(data) {
         let s, ok = parse_stun(data);
         if ok && s.kind == BINDING_REQUEST { return names_us(p, data, s); }
@@ -280,7 +307,7 @@ fn path_of(p: const Peer&, s: const Stun&) -> i64 {
 // --- Receiving ---------------------------------------------------------------
 
 fn receive(p: Peer&, now: i64, from: const Address&, data: const u8[:]) {
-    if p.state == State.Closed || data.len == 0 { return; }
+    if p.state == State.Closed || data.len == 0 || (p.set.relay_only && !from.relayed) { return; }
     if is_stun(data) { take_stun(p, now, from, data); return; }
     var known = false;
     for x in p.paths { if x.valid && same_address(x.address, from) { known = true; } }
@@ -320,7 +347,7 @@ fn take_stun(p: Peer&, now: i64, from: const Address&, data: const u8[:]) {
             return;
         }
         begin_stun(out, BINDING_SUCCESS, s.id);
-        stun_address(out, from);
+        stun_address(out, 0x0020, from);
         finish_stun(out, p.password);
         reply(p, from, out);
         let i = add_path(p, now, from, s.priority);
@@ -334,7 +361,7 @@ fn take_stun(p: Peer&, now: i64, from: const Address&, data: const u8[:]) {
     } else if s.kind == BINDING_SUCCESS && s.has_mapped {
         if p.discovering && s.id == p.server_id && same_address(from, p.server) {
             p.discovering = false;
-            add_local(p, s.mapped, 100);
+            if !p.set.relay_only { add_local(p, s.mapped, REFLEXIVE); }
             return;
         }
         let i = path_of(p, s);
@@ -361,7 +388,7 @@ fn choose_path(p: Peer&, now: i64, i: i64) {
     if !x.valid || !x.nominated || i == p.path { return; }
     if p.path >= 0 {
         let old .= p.paths[p.path];
-        if x.priority <= old.priority && now - old.asked_at < 5000000 { return; }
+        if x.rank <= old.rank && now - old.asked_at < 5000000 { return; }
     }
     p.path = i;
     if p.dtls.step == Step.Idle {
@@ -526,7 +553,8 @@ fn check_path(p: Peer&, now: i64, i: i64, out: u8[>..]&) {
     name.push(':');
     name.append(p.ufrag);
     stun_attribute(out, 0x0006, name);
-    stun_attribute(out, 0x0024, "\x6e\xff\xff\xff");
+    // What this address would be worth if the browser did not know it yet.
+    stun_attribute(out, 0x0024, if x.address.relayed { "\0\xff\xff\xff" } else { "\x6e\xff\xff\xff" });
     stun_attribute(out, 0x8029, p.server_id[..8]);
     finish_stun(out, p.remote_password);
 }
@@ -695,19 +723,21 @@ fn next_wake(p: const Peer&) -> i64 {
     return at;
 }
 
-// Ends the connection. The datagrams that it returns through `F` tell the
-// browser, which otherwise waits before it gives up.
+// Ends the connection. The datagrams that it hands to `F`, each with its
+// address, tell the browser, which otherwise waits before it gives up.
 fn close<F>(p: Peer&) {
     if p.state == State.Connected {
+        var to = p.paths[p.path].address;
         var out: u8[>..] = [];
         write_reports(p, p.report_at, out);
         var names: u32[..3] = [p.video.ssrc, p.audio.ssrc];
         write_goodbye(out, names);
         seal_report(p, out);
-        F(p.paths[p.path].address, out[..]);
+        F(to, out);
         out.clear();
         dtls_goodbye(p.dtls, out);
-        F(p.paths[p.path].address, out[..]);
+        to = p.paths[p.path].address;
+        F(to, out);
     }
     close_with(p, "closed");
 }
