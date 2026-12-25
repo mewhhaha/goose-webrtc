@@ -31,26 +31,26 @@ unpack() {
 if [[ -n "${GOOSEW:-}" ]]; then
     goosew_bin="$GOOSEW"
 else
-    pkg=goose-to-wasm-v2026.6-25-linux-x64
-    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-25/$pkg.tar.gz" \
-        ba5cd0b5590651c7c8708f4aad5e3de1ab466642d9e9b05a7cb65f87812c4d77
+    pkg=goose-to-wasm-v2026.6-26-linux-x64
+    unpack "https://github.com/mewhhaha/goose-to-wasm/releases/download/v2026.6-26/$pkg.tar.gz" \
+        c5c2b849f18ca5450d41a009cf12ece450a928c0ec91a43dce3ee54260fc6f56
     goosew_bin="$unpacked/$pkg/bin/goosew"
 fi
 if [[ -n "${WTIME_AOT:-}" ]]; then
     wtime_bin="$WTIME_AOT"
 else
-    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.52/wtime-aot-v0.18.52-x86_64-unknown-linux-gnu.tar.gz" \
-        6c2a5669b9160bdf1ce2d47b8738cf2a0e42525a3524289a272e729ba62fcd28
+    unpack "https://github.com/mewhhaha/wtime/releases/download/v0.18.53/wtime-aot-v0.18.53-x86_64-unknown-linux-gnu.tar.gz" \
+        843e96faff1f481a9513af1bda4ea819085a739702e15426442db4d7b966ae02
     wtime_bin="$unpacked/wtime-aot"
 fi
 
 # goose-crypto, which the library needs, and what the examples and the tests
 # use. Set CRYPTO, H264, PIPEWIRE or GOOSE_HOST to try another checkout.
-crypto_commit=bdd6fae8e4f3f120206b3e8fff8890acf6f1428e
+crypto_commit=493eaee008cd31daf86c4e275dbf2148b0db663d
 pipewire_commit=381f0fb2789d63dc553f6698d829195953892043
 h264_commit=62ec802fdcef12dcaf8ee6d821a4c6da3230056a
 if [[ -z "${CRYPTO:-}" ]]; then
-    unpack "https://codeload.github.com/mewhhaha/goose-crypto/tar.gz/$crypto_commit" 4fcde8c47976fdb0b2247e5951b8c2efe5d4a20dfd8bce2fb6da02093082b390
+    unpack "https://codeload.github.com/mewhhaha/goose-crypto/tar.gz/$crypto_commit" 64e9d9ce65c843313d277d2c5e639a1eb531cef501570a1ea3546cf621b990dd
     CRYPTO="$unpacked/goose-crypto-$crypto_commit"
 fi
 if [[ -z "${H264:-}" ]]; then
