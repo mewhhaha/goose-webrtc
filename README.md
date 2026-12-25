@@ -198,8 +198,8 @@ In the last case 1.4 Mb/s got through and the connection's queue stayed
 below 40 ms. The delay is the time that one such picture takes at that rate. These
 are single runs of [tests/browser.py](tests/browser.py).
 
-Packing and encrypting takes about 24 to 30 µs a packet, or 2.1 to 2.7 ms for
-100 KB, of which 4 to 9 µs go into erasing keys from memory
+Packing and encrypting takes about 27 to 31 µs a packet, or 2.4 to 2.7 ms for
+100 KB, of which 2 to 3 µs go into erasing keys from memory
 ([tests/bench.goose](tests/bench.goose)).
 
 ## Tests
