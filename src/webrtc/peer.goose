@@ -125,6 +125,7 @@ fn close_with(p: Peer&, why: const u8[:]) {
     crypto::wipe_state(p.dtls.out_cipher);
     crypto::wipe_state(p.dtls.in_cipher);
     crypto::wipe(p.dtls.master);
+    crypto::wipe(p.identity.secret);
 }
 
 const LETTERS: const u8[:] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

@@ -54,6 +54,12 @@ fn draw_noise(pixels: u8[>..]&, width: i64, height: i64, seed: i64, coarse: i64)
     }
 }
 
+// Whether the peer still has its copy of the certificate's private key.
+fn holds_key(p: const webrtc::Peer&) -> bool {
+    for b in p.identity.secret { if b != 0 { return true; } }
+    return false;
+}
+
 fn main() {
     var identity = webrtc::Identity {};
     assert(webrtc::make_identity(identity));
@@ -172,7 +178,7 @@ fn main() {
                 ",\"waiting\":", p.speed.waiting, ",\"arriving\":", webrtc::arriving_rate(p.speed), ",\"queued\":", p.queue.waiting, ",\"repeated\":", p.repeated, ",\"packets\":", p.video.packets, ",\"trip\":", p.round_trip,
                 ",\"discovering\":", p.discovering, ",\"relay\":", (if relay.state == webrtc::RelayState.Off { 0 } else if relay.state == webrtc::RelayState.Asking { 1 }
                 else if relay.state == webrtc::RelayState.Ready { 2 } else { 3 }), ",\"refusal\":\"", relay.problem, "\",\"relayed\":", p.path >= 0 && p.paths[p.path].address.relayed,
-                ",\"profile\":", p.dtls.profile, ",\"group\":", p.dtls.group, "}");
+                ",\"profile\":", p.dtls.profile, ",\"group\":", p.dtls.group, ",\"key\":", holds_key(p), "}");
         } else if op == 'u' {
             // SRTP by itself: profile, control or not, index, key and salt.
             let profile, _c = binary::read_u8(r);
