@@ -343,7 +343,9 @@ class Channel(Case):
             self.back.pop(0)
 
     def busy(self):
-        return not self.reports or 0 not in self.reports[-1][1]["talk"]["echoes"]
+        # A channel only closes once a pause lets everything before it arrive.
+        talk = self.reports[-1][1]["talk"] if self.reports else None
+        return not talk or 0 not in talk["echoes"] or not talk["closed"]
 
     def check(self):
         super().check()

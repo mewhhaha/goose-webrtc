@@ -14,6 +14,7 @@ import crypto.p256;
 import crypto.sha256;
 import crypto.support;
 import crypto.tls12;
+import crypto.wipe;
 import crypto.x25519;
 import webrtc.certificate;
 import webrtc.srtp;
@@ -418,6 +419,14 @@ fn take_key_exchange(d: Dtls&, body: const u8[:]) -> bool {
 fn answer(d: Dtls&, id: const Identity&) -> bool {
     var secret: u8[32] = [0; 32];
     var shared: u8[32] = [0; 32];
+    let ok = answer_with(d, id, secret, shared);
+    crypto::wipe(secret);
+    crypto::wipe(shared);
+    return ok;
+}
+
+// `secret` and `shared` are room for the key exchange. The caller erases them.
+fn answer_with(d: Dtls&, id: const Identity&, secret: u8[:], shared: u8[:]) -> bool {
     var share: u8[>..] = [];
     if d.group == 29 {
         if !random_bytes(secret) || !crypto::x25519(secret, d.peer_share, shared) { return false; }
@@ -462,15 +471,13 @@ fn answer(d: Dtls&, id: const Identity&) -> bool {
     crypto::aes_gcm_set_key(d.out_cipher, keys[..16]);
     crypto::aes_gcm_set_key(d.in_cipher, keys[16..32]);
     for i in 4 { d.out_salt[i] = keys[32 + i]; d.in_salt[i] = keys[36 + i]; }
+    crypto::wipe(keys);
     d.ready = true;
 
     add_record(d, CHANGE_CIPHER, 0, "\x01");
     var end: u8[12] = [0; 12];
     crypto::tls12_prf(crypto::Sha256 {}, d.master, "client finished", transcript_hash(d), end);
     add_message(d, FINISHED, 1, end);
-    crypto::clear_bytes(secret);
-    crypto::clear_bytes(shared);
-    crypto::clear_bytes(keys);
     return true;
 }
 
@@ -490,6 +497,6 @@ fn srtp_pair(d: const Dtls&) -> SrtpPair {
         rtcp: srtp_keyed(d.profile, used[..16], used[32..32 + n], true),
         browser_rtcp: srtp_keyed(d.profile, used[16..32], used[32 + n..], true),
     };
-    crypto::clear_bytes(all);
+    crypto::wipe(all);
     return pair;
 }

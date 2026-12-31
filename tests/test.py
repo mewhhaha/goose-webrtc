@@ -597,6 +597,34 @@ def test_channels(peer):
     assert "m=application 0 " in call.answer and "sctp-port" not in call.answer
 
 
+def test_stray_messages(peer):
+    """Messages on streams that no channel uses do not hold up the others."""
+    a = Association(peer)
+    a.send(a.opening(0, 1, b"keys"))
+    for i in range(1, 1100):
+        a.send(a.data(i, 7, i, 51, b"stray"))
+    a.send(a.data(1100, 1, 1, 51, b"key"))
+    assert a.report()[0] == 1100 and a.report()[2] > 1_000_000, a.report()
+    assert peer.messages() == [(1, "keys", "key")]
+    # While the message that opens a channel may still come, what follows waits.
+    a.send(a.data(1102, 9, 1, 51, b"first"), a.data(1103, 9, 0, 51, b"loose", 7))
+    assert peer.messages() == []
+    a.send(a.opening(1101, 9, b"late"))
+    assert peer.messages() == [(9, "late", "first"), (9, "late", "loose")]
+    # The same if that message comes in pieces.
+    opening = struct.pack(">BBHIHH", 3, 0, 0, 0, 5, 0) + b"split"
+    a.send(a.data(1104, 11, 0, 50, opening[:6], 2), a.data(1106, 11, 1, 51, b"second"))
+    a.send(a.data(1105, 11, 0, 50, opening[6:], 1))
+    assert peer.messages() == [(11, "split", "second")]
+    # One channel more than there is room for: its messages go as well.
+    for i in range(17):
+        a.send(a.opening(1107 + i, 21 + 2 * i, b"many"))
+    for i in range(1124, 2200):
+        a.send(a.data(i, 53, 1, 51, b"stray"))
+    a.send(a.data(2200, 1, 2, 51, b"key"))
+    assert peer.messages() == [(1, "keys", "key")]
+
+
 def test_hostile_channels(peer):
     """A page that writes nonsense into its data channels harms nobody."""
     rng = random.Random(6)
@@ -677,6 +705,20 @@ def test_imposters(peer):
     call = Call(peer)
     call.run()
     assert not peer.receive(("192.0.2.8", 9), b"\x80\xc8" + bytes(40), call.now)
+
+
+def test_forgets_key(peer):
+    """However a connection ends, the peer's copy of the private key goes."""
+    call = Call(peer)
+    assert call.run()["key"]
+    peer.close(call.now)
+    assert not peer.info()["key"]
+    call = Call(peer)
+    call.browser = Browser(CM, b"X25519:P-256")
+    info = call.run()
+    assert info["state"] == 3 and not info["key"], info
+    # The caller's own key still serves the next connection.
+    assert Call(peer).run()["state"] == 2
 
 
 def test_silence(peer):

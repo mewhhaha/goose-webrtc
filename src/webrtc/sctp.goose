@@ -340,7 +340,7 @@ fn take_whole(s: Sctp&, i: i64, out: u8[..16384]&) -> bool {
 fn take_openings(s: Sctp&) {
     loop {
         let i = next_whole(s, true);
-        if i < 0 { return; }
+        if i < 0 { break; }
         let stream = s.pieces[i].stream;
         var m: u8[..16384] = [];
         let fits = take_whole(s, i, m);
@@ -354,6 +354,18 @@ fn take_openings(s: Sctp&) {
         let name = m[12..12 + min(size, 64)];
         s.channels.push(Channel { stream: stream, name: name, ordered: m[1] & 0x80 == 0, next_in: 1, .. });
         queue_message(s, stream, CONTROL, "\x02");
+    }
+    drop_strays(s);
+}
+
+// Drops what came on streams without a channel, which nobody would ever take.
+// The message that opens a channel has a lower number than all that follow on
+// it. So once everything up to a piece has arrived, that message is not missing.
+fn drop_strays(s: Sctp&) {
+    if s.held == 0 { return; }
+    for i in IN_SLOTS {
+        let x .= s.pieces[i];
+        if x.held && x.number <= s.in_done && x.kind != CONTROL && find_channel(s, x.stream) < 0 { drop_piece(s, i); }
     }
 }
 
